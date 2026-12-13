@@ -1,0 +1,510 @@
+#import <sys/proc.h>
+#import "Agents.h"
+#import <sqlite3.h>
+#import <libproc.h>
+#import <sys/file.h>
+#import <sys/stat.h>
+#import <unistd.h>
+#import <errno.h>
+
+// A terminal is identified by its process and birth time. A daemon can own
+// several thread locks, and several terminals can share one working directory.
+@interface TerminalClient : NSObject
+@property pid_t pid;
+@property NSTimeInterval started;
+@property(copy) NSArray<NSNumber *> *directory;
+@end
+@implementation TerminalClient @end
+
+@interface TerminalThread : NSObject
+@property(copy) NSString *key;
+@property(copy) NSArray<NSNumber *> *directory;
+@property NSTimeInterval firstSeen, attached;
+@property TerminalClient *owner;
+@end
+@implementation TerminalThread @end
+
+@interface Roster ()
+// Retain even a departed owner's identity until its lock or attachment changes.
+@property(copy) NSDictionary<NSString *,TerminalThread *> *terminals;
+@end
+
+@implementation Session
+- (NSString *)actionText {
+    if(self.phase!=Waiting)return @"";
+    switch(self.need){
+        case AnswerQuestion: return @"Answer question";
+        case ReviewApproval: return @"Approve or deny";
+        case CheckDialog: return @"Check dialog";
+        default: return self.codex?@"Check thread":@"Check terminal";
+    }
+}
+- (NSString *)identifier {
+    if(self.codex)return [NSString stringWithFormat:@"Thread %@",self.tag];
+    return [self.tag hasPrefix:@"T"]?[NSString stringWithFormat:@"Terminal %@",[self.tag substringFromIndex:1]]:self.tag;
+}
+- (NSString *)toolText {
+    if(!self.toolCalls)return @"—";
+    return [self.toolCalls.stringValue stringByAppendingString:self.partialTools?@"+":@""];
+}
+@end
+@implementation Roster
+- (NSUInteger)count { return self.codex.count + self.claude.count; }
+- (NSUInteger)countFor:(Phase)p {
+    NSUInteger n=0;
+    for (Session *s in self.codex) if (s.phase==p) n++;
+    for (Session *s in self.claude) if (s.phase==p) n++;
+    return n;
+}
+- (NSArray<Session *> *)waiting {
+    NSMutableArray *out=[NSMutableArray array];
+    for(Session *s in self.codex)if(s.phase==Waiting)[out addObject:s];
+    for(Session *s in self.claude)if(s.phase==Waiting)[out addObject:s];
+    return out;
+}
+@end
+
+NSString *phaseName(Phase p) {
+    return @[@"Open",@"Idle",@"Shell",@"Working",@"Needs you",@"Error",@"Paused"][p];
+}
+NSString *elapsedTime(NSTimeInterval start, NSTimeInterval now) {
+    if (start<=0 || start>now+5) return @"";
+    NSInteger t=MAX(0,(NSInteger)(now-start));
+    if (t<60) return [NSString stringWithFormat:@"%lds",(long)t];
+    if (t<3600) return [NSString stringWithFormat:@"%ldm",(long)(t/60)];
+    if (t<86400) return [NSString stringWithFormat:@"%ldh",(long)(t/3600)];
+    return [NSString stringWithFormat:@"%ldd",(long)(t/86400)];
+}
+
+static NSString *string(id value) {return [value isKindOfClass:NSString.class] ? value : @"";}
+static NSTimeInterval stamp(id value) {
+    if (![value isKindOfClass:NSNumber.class]) return 0;
+    double n=[value doubleValue];
+    return n>100000000000.0 ? n/1000.0 : n;
+}
+
+// Never put a raw user message, a command, a path or a transcript on the LCD.
+static NSString *shortLabel(NSString *candidate, NSString *dir, NSString *fallback) {
+    NSString *label=[candidate stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!label.length || label.length>42 || [label rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location!=NSNotFound ||
+        [label rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\@=?#"]].location!=NSNotFound)
+        label=dir.lastPathComponent;
+    if (!label.length || [label rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location!=NSNotFound) return fallback;
+    NSDictionary *special=@{@"ios":@"iOS", @"macos":@"macOS", @"api":@"API", @"ui":@"UI", @"pcb":@"PCB",
+        @"usb":@"USB", @"ai":@"AI", @"cli":@"CLI", @"ux":@"UX", @"p-and-l":@"P&L"};
+    if (special[label.lowercaseString]) return special[label.lowercaseString];
+    NSMutableArray *parts=[NSMutableArray array];
+    for (NSString *word in [label componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" -_"]]) {
+        if (!word.length) continue;
+        [parts addObject:special[word.lowercaseString]?:([word isEqual:word.lowercaseString]||[word isEqual:word.uppercaseString] ? word.capitalizedString : word)];
+    }
+    return parts.count ? [parts componentsJoinedByString:@" "] : fallback;
+}
+
+static InputNeed inputNeed(NSString *status) {
+    NSString *s=[[status.lowercaseString componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@" _-"]] componentsJoinedByString:@""];
+    if([@[@"permission",@"permissionprompt",@"permissionrequest",@"approval",@"waitingforapproval",
+         @"waitingonapproval",@"sandboxrequest",@"awaitingapproval"] containsObject:s])return ReviewApproval;
+    if([@[@"inputneeded",@"needsinput",@"waitingforinput",@"waitingonuserinput",@"awaitinginput",
+         @"waitingforuserinput",@"askuserquestion",@"question"] containsObject:s])return AnswerQuestion;
+    if([@[@"dialogopen",@"workerrequest"] containsObject:s])return CheckDialog;
+    if([@[@"waiting",@"blocked",@"needsattention"] containsObject:s])return CheckAgent;
+    return NoInput;
+}
+
+static Phase claudePhase(NSString *status) {
+    NSString *s=status.lowercaseString;
+    if ([@[@"busy",@"working",@"running",@"thinking",@"active",@"processing",@"streaming"] containsObject:s]) return Working;
+    if (inputNeed(s)) return Waiting;
+    if ([s isEqual:@"shell"]) return Shell;
+    if ([s isEqual:@"idle"]) return Idle;
+    if ([s isEqual:@"paused"]) return Paused;
+    if ([@[@"failed",@"error"] containsObject:s]) return Failed;
+    return Open;
+}
+
+static NSArray *ordered(NSArray *arr) {
+    return [arr sortedArrayUsingComparator:^NSComparisonResult(Session *a,Session *b) {
+        if (a.opened!=b.opened) return a.opened<b.opened ? NSOrderedAscending : NSOrderedDescending;
+        return [a.key compare:b.key];
+    }];
+}
+
+static BOOL liveProcess(const struct proc_bsdinfo *info) {
+    return info->pbi_uid==getuid() && info->pbi_status!=SZOMB && !(info->pbi_flags & PROC_FLAG_INEXIT);
+}
+
+static NSTimeInterval processStart(const struct proc_bsdinfo *info) {
+    return info->pbi_start_tvsec + info->pbi_start_tvusec * 1.e-6;
+}
+
+static NSArray *readClaude(NSString *root, NSMutableArray *issues) {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *dir=[root stringByAppendingPathComponent:@".claude/sessions"];
+    NSError *err=nil;
+    NSArray *names=[fm contentsOfDirectoryAtPath:dir error:&err];
+    if (!names && err.code!=NSFileReadNoSuchFileError) [issues addObject:@"Claude unavailable"];
+    NSMutableArray *result=[NSMutableArray array];
+    for (NSString *file in names) {
+        if (![file.pathExtension isEqual:@"json"]) continue;
+        pid_t pid=file.stringByDeletingPathExtension.intValue;
+        if (pid<=1 || ![file isEqual:[NSString stringWithFormat:@"%d.json",pid]]) continue;
+        NSString *path=[dir stringByAppendingPathComponent:file];
+        struct stat st;
+        if (lstat(path.fileSystemRepresentation,&st) || !S_ISREG(st.st_mode) || st.st_uid!=getuid() || st.st_size>262144) continue;
+        NSData *data=[NSData dataWithContentsOfFile:path];
+        NSDictionary *m=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
+        if (![m isKindOfClass:NSDictionary.class] || ![m[@"pid"] isKindOfClass:NSNumber.class] || [m[@"pid"] intValue]!=pid) continue;
+        NSString *status=string(m[@"status"]).lowercaseString;
+        if ([@[@"exited",@"terminated",@"killed",@"closed",@"dead",@"shutdown"] containsObject:status]) continue;
+        struct proc_bsdinfo pi={0};
+        int n=proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&pi,sizeof pi);
+        int lookupError=errno;
+        NSString *tag=nil;
+        NSTimeInterval started=stamp(m[@"startedAt"]);
+        if (n==sizeof pi) {
+            if (!liveProcess(&pi) || pi.pbi_pid!=(uint32_t)pid) continue;
+            // A PID can be reused after a terminal was closed. Check the OS creation time.
+            struct tm parsed={0};
+            const char *ps=string(m[@"procStart"]).UTF8String;
+            if (strptime(ps,"%a %b %e %T %Y",&parsed)) {
+                if (fabs(difftime(timegm(&parsed),pi.pbi_start_tvsec))>4) continue;
+            } else {
+                // Older registries omit procStart. A new owner of this PID
+                // cannot have launched after the old session registered.
+                double registered=started ?: st.st_mtimespec.tv_sec+st.st_mtimespec.tv_nsec*1.e-9;
+                if (processStart(&pi)>registered+1) continue;
+            }
+            if (pi.e_tdev!=(unsigned)-1) {
+                char tty[64]={0};
+                if (devname_r(pi.e_tdev,S_IFCHR,tty,sizeof tty)!=NULL && !strncmp(tty,"ttys",4))
+                    tag=[NSString stringWithFormat:@"T%02d",atoi(tty+4)];
+            }
+        } else if (lookupError==ESRCH || kill(pid,0)!=0) continue;
+        NSString *name=string(m[@"name"]);
+        if (![@[@"user",@"custom",@"manual"] containsObject:string(m[@"nameSource"])]) name=@"";
+        Session *s=[Session new];
+        s.label=shortLabel(name,string(m[@"cwd"]),@"Claude");
+        s.key=string(m[@"sessionId"]).length ? m[@"sessionId"] : file;
+        s.tag=tag?:[NSString stringWithFormat:@"#%d",pid];
+        s.phase=claudePhase(status);
+        if(s.phase==Waiting){
+            s.need=inputNeed(string(m[@"waitingFor"]))?:inputNeed(string(m[@"status"]));
+        }
+        s.opened=started;
+        s.since=stamp(m[@"statusUpdatedAt"])?:stamp(m[@"updatedAt"])?:started;
+        s.context=claudeContext(root,m);
+        s.toolCalls=s.context.toolCalls;
+        s.partialTools=s.context.partialTools;
+        [result addObject:s];
+    }
+    return ordered(result);
+}
+
+static sqlite3 *openDB(NSString *file) {
+    sqlite3 *db=NULL;
+    if (sqlite3_open_v2(file.fileSystemRepresentation,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOMUTEX,NULL)!=SQLITE_OK) {
+        sqlite3_close(db);return NULL;
+    }
+    sqlite3_busy_timeout(db,120);
+    return db;
+}
+static NSString *col(sqlite3_stmt *st,int i) {
+    const unsigned char *p=sqlite3_column_text(st,i);
+    return p ? [NSString stringWithUTF8String:(const char *)p]?:@"" : @"";
+}
+static sqlite3_stmt *statement(sqlite3 *db,const char *sql) {
+    sqlite3_stmt *st=NULL;
+    return db && sqlite3_prepare_v2(db,sql,-1,&st,NULL)==SQLITE_OK ? st : NULL;
+}
+static void bindKey(sqlite3_stmt *st,NSString *key) {
+    sqlite3_reset(st);
+    sqlite3_bind_text(st,1,key.UTF8String,-1,SQLITE_TRANSIENT);
+}
+static Phase codexPhase(NSString *status) {
+    if ([status isEqual:@"inProgress"]) return Working;
+    if ([status isEqual:@"completed"]) return Idle;
+    if ([status isEqual:@"interrupted"]) return Paused;
+    if ([status isEqual:@"failed"]) return Failed;
+    if (inputNeed(status)) return Waiting;
+    return Open;
+}
+
+// A turn can be inProgress in the history DB throughout an approval dialog.
+// Only an explicit flag in the runtime status should interrupt a working card.
+void applyCodexStatus(Session *s,NSDictionary *status) {
+    if(!s.codex || ![status isKindOfClass:NSDictionary.class] || ![status[@"type"] isEqual:@"active"])return;
+    NSArray *flags=status[@"activeFlags"];
+    if(![flags isKindOfClass:NSArray.class])return;
+    InputNeed need=[flags containsObject:@"waitingOnApproval"]?ReviewApproval:
+        [flags containsObject:@"waitingOnUserInput"]?AnswerQuestion:NoInput;
+    if(need){
+        s.need=need;s.phase=Waiting;s.activity=nil;
+    }
+}
+
+static double seconds(struct timespec t) {
+    return t.tv_sec + t.tv_nsec * 1.e-9;
+}
+
+// Only inspect the current user's Codex terminals. An app server has no
+// controlling terminal. Never examine process arguments or the environment.
+static BOOL codexTerminal(pid_t pid,struct proc_bsdinfo *pi) {
+    if (proc_pidinfo(pid,PROC_PIDTBSDINFO,0,pi,sizeof *pi)!=sizeof *pi ||
+        !liveProcess(pi) || pi->e_tdev==(uint32_t)-1) return NO;
+    return !strcmp(pi->pbi_comm,"codex") || !strcmp(pi->pbi_name,"codex-aarch64-apple-darwin") ||
+           !strcmp(pi->pbi_name,"codex-x86_64-apple-darwin");
+}
+
+static NSArray<TerminalClient *> *codexClients(NSSet<NSNumber *> *claimed) {
+    int bytes=proc_listpids(PROC_UID_ONLY,getuid(),NULL,0);
+    if (bytes<=0 || bytes>INT_MAX-4096) return nil;
+    int capacity=bytes+4096;
+    NSMutableData *buffer=[NSMutableData dataWithLength:capacity];
+    pid_t *pids=buffer.mutableBytes;
+    bytes=proc_listpids(PROC_UID_ONLY,getuid(),pids,capacity);
+    if (bytes<=0 || bytes>=capacity) return nil; // Don't interpret a failed scan as mass exit.
+    NSMutableArray *clients=[NSMutableArray array];
+    for (size_t i=0;i<bytes/sizeof(pid_t);i++) {
+        struct proc_bsdinfo pi={0};
+        if (!codexTerminal(pids[i],&pi) || [claimed containsObject:@(pids[i])]) continue;
+        TerminalClient *client=[TerminalClient new];
+        client.pid=pids[i];
+        client.started=processStart(&pi);
+        struct proc_vnodepathinfo paths={0};
+        if (proc_pidinfo(client.pid,PROC_PIDVNODEPATHINFO,0,&paths,sizeof paths)==sizeof paths) {
+            struct vinfo_stat cwd=paths.pvi_cdir.vip_vi.vi_stat;
+            client.directory=@[@(cwd.vst_dev),@(cwd.vst_ino)];
+        }
+        [clients addObject:client];
+    }
+    // Assign newer processes first. An older process could also have been
+    // running when the newer thread opened, but the reverse is impossible.
+    return [clients sortedArrayUsingComparator:^NSComparisonResult(TerminalClient *a,TerminalClient *b) {
+        return [@(b.started) compare:@(a.started)];
+    }];
+}
+
+static NSSet<NSString *> *disconnectedTerminals(NSDictionary<NSString *,TerminalThread *> *threads,
+                                              Roster *previous,NSMutableArray *issues) {
+    if (!threads.count) return [NSSet set];
+    NSMutableSet<NSNumber *> *claimed=[NSMutableSet set];
+    NSMutableArray<TerminalThread *> *unbound=[NSMutableArray array];
+    NSMutableSet *gone=[NSMutableSet set];
+    for (TerminalThread *t in threads.allValues) {
+        TerminalThread *old=previous.terminals[t.key];
+        if (!old.owner || old.attached!=t.attached) {
+            [unbound addObject:t];
+            continue;
+        }
+        // If the PID disappeared, don't hand this lock to a sibling in the
+        // same folder. A later reattachment has its own marker timestamp.
+        if (t!=old) t.owner=old.owner;
+        struct proc_bsdinfo pi={0};
+        if (codexTerminal(t.owner.pid,&pi) && processStart(&pi)==t.owner.started)
+            [claimed addObject:@(t.owner.pid)];
+        else [gone addObject:t.key];
+    }
+    if (!unbound.count) return gone;
+    NSMutableArray<TerminalClient *> *clients=[codexClients(claimed) mutableCopy];
+    if (!clients) {
+        [issues addObject:@"Codex terminals unavailable"];
+        return gone;
+    }
+    // A marker is evidence of a TUI attachment, never proof of liveness.
+    // Match each terminal at most once, even on a cold start with stale locks.
+    // Prefer project matches, then an unambiguous fresh launch from another
+    // directory (for example, 'codex resume' from the user's home folder).
+    for (int pass=0;pass<2;pass++) {
+        for (TerminalClient *c in clients.copy) {
+            TerminalThread *best=nil;
+            double nearest=DBL_MAX;
+            for (TerminalThread *t in unbound) {
+                if (c.started>t.attached) continue;
+                if (!pass && ![t.directory isEqual:c.directory]) continue;
+                double delta=(c.started<=t.firstSeen?t.firstSeen:t.attached)-c.started;
+                if (pass && delta>3) continue;
+                if (pass && best) { best=nil; break; }
+                if (delta<nearest) { best=t; nearest=delta; }
+            }
+            if (!best) continue;
+            best.owner=c;
+            [unbound removeObject:best];
+            [clients removeObject:c];
+        }
+    }
+    for (TerminalThread *t in unbound) [gone addObject:t.key];
+    return gone;
+}
+
+static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous,Roster *next) {
+    NSString *dir=[root stringByAppendingPathComponent:@".codex"];
+    NSString *locks=[dir stringByAppendingPathComponent:@"thread-writer-locks"];
+    NSError *err=nil;
+    NSArray *files=[NSFileManager.defaultManager contentsOfDirectoryAtPath:locks error:&err];
+    if (!files && err.code!=NSFileReadNoSuchFileError) [issues addObject:@"Codex unavailable"];
+    NSMutableDictionary<NSString *,NSNumber *> *live=[NSMutableDictionary dictionary];
+    for (NSString *file in files) {
+        NSString *sid=file.stringByDeletingPathExtension;
+        if (![file.pathExtension isEqual:@"lock"] || ![[NSUUID alloc] initWithUUIDString:sid]) continue;
+        int fd=open([locks stringByAppendingPathComponent:file].fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+        if (fd<0) continue;
+        // A stale file is harmless. Only include threads with an actual writer.
+        struct stat st;
+        if (!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid==getuid() &&
+            flock(fd,LOCK_SH|LOCK_NB)<0 && errno==EWOULDBLOCK)
+            live[sid]=@(seconds(st.st_mtimespec));
+        close(fd);
+    }
+    if (!live.count) return @[];
+    sqlite3 *state=openDB([dir stringByAppendingPathComponent:@"state_5.sqlite"]);
+    sqlite3 *history=openDB([dir stringByAppendingPathComponent:@"thread_history_1.sqlite"]);
+    // Older versions don't expose an originator. Keep the writer-only rule
+    // for other clients and for schemas without any evidence of TUI ownership.
+    sqlite3_stmt *origin=statement(state,"SELECT cwd,originator FROM threads WHERE id=?1");
+    if (!origin) origin=statement(state,"SELECT cwd,NULL FROM threads WHERE id=?1");
+    sqlite3_stmt *archived=statement(state,"SELECT archived FROM threads WHERE id=?1");
+    NSString *markers=[dir stringByAppendingPathComponent:@"tui-thread-reference-capabilities"];
+    NSMutableDictionary *terminals=[NSMutableDictionary dictionary];
+    for (NSString *sid in live.allKeys) {
+        if (archived) {
+            bindKey(archived,sid);
+            if (sqlite3_step(archived)==SQLITE_ROW && sqlite3_column_int(archived,0)) {
+                [live removeObjectForKey:sid];
+                continue;
+            }
+        }
+        if (origin) bindKey(origin,sid);
+        if (!origin || sqlite3_step(origin)!=SQLITE_ROW) {
+            // A temporarily unavailable database must not bring a closed
+            // terminal back as a generic card while its writer is lingering.
+            TerminalThread *old=previous.terminals[sid];
+            if (old.owner) terminals[sid]=old;
+            continue;
+        }
+        struct stat mark;
+        BOOL marked=!lstat([markers stringByAppendingPathComponent:sid].fileSystemRepresentation,&mark) &&
+                    S_ISREG(mark.st_mode) && mark.st_uid==getuid();
+        if (!marked && ![col(origin,1) isEqual:@"codex-tui"]) continue;
+        TerminalThread *t=[TerminalThread new];
+        t.key=sid;
+        // Use directory identity, so aliases like /var and /private/var agree.
+        struct stat cwd;
+        NSString *path=col(origin,0);
+        if (path.isAbsolutePath && stat(path.fileSystemRepresentation,&cwd)==0 && S_ISDIR(cwd.st_mode))
+            t.directory=@[@((uint32_t)cwd.st_dev),@(cwd.st_ino)];
+        t.attached=live[sid].doubleValue;
+        if (marked) t.attached=MAX(t.attached,seconds(mark.st_mtimespec));
+        t.firstSeen=marked?seconds(mark.st_birthtimespec):t.attached;
+        terminals[sid]=t;
+    }
+    sqlite3_finalize(origin);
+    sqlite3_finalize(archived);
+    NSSet *gone=disconnectedTerminals(terminals,previous,issues);
+    next.terminals=terminals;
+    sqlite3_stmt *meta=statement(state,"SELECT cwd,name,agent_nickname,created_at,updated_at,source,model FROM threads WHERE id=?1");
+    // Older schemas may lack this column. Keep status and labels independent.
+    sqlite3_stmt *path=statement(state,"SELECT rollout_path FROM threads WHERE id=?1");
+    sqlite3_stmt *turn=statement(history,"SELECT status,started_at,completed_at FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1");
+    sqlite3_stmt *calls=statement(history,
+        "SELECT count(*) FROM thread_items WHERE thread_id=?1 AND turn_id="
+        "(SELECT turn_id FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1) "
+        "AND item_type IN ('commandExecution','fileChange','mcpToolCall','dynamicToolCall',"
+        "'collabAgentToolCall','webSearch','imageView','imageGeneration','sleep')");
+    // The activity query never selects a message body or command string.
+    sqlite3_stmt *activity=statement(history,
+        "SELECT item_type,completed_at_ms FROM thread_items WHERE thread_id=?1 AND turn_id="
+        "(SELECT turn_id FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1) "
+        "ORDER BY rollout_ordinal DESC LIMIT 1");
+    NSDictionary *verbs=@{@"reasoning":@"Thinking", @"agentMessage":@"Writing", @"commandExecution":@"Running",
+        @"fileChange":@"Editing", @"mcpToolCall":@"Using tools", @"webSearch":@"Searching",
+        @"imageView":@"Viewing", @"contextCompaction":@"Organizing", @"sleep":@"Waiting"};
+    if (!meta || !turn) [issues addObject:@"Codex metadata offline"];
+    NSMutableArray *result=[NSMutableArray array];
+    for (NSString *sid in live) {
+        if ([gone containsObject:sid]) continue;
+        Session *s=[Session new];s.codex=YES;s.key=sid;
+        s.tag=[sid substringWithRange:NSMakeRange(4,4)].uppercaseString;
+        s.label=@"Codex";
+        if (meta) {
+            bindKey(meta,sid);
+            if (sqlite3_step(meta)==SQLITE_ROW) {
+                if ([col(meta,5) containsString:@"\"guardian\""] || [col(meta,6) isEqual:@"codex-auto-review"]) continue;
+                s.model=col(meta,6);
+                NSString *name=col(meta,2).length?col(meta,2):col(meta,1);
+                if ([name.lowercaseString isEqual:@"check universal screen"]) name=@"Universal Screen";
+                s.label=shortLabel(name,col(meta,0),@"Codex");
+                s.opened=sqlite3_column_double(meta,3);
+                s.since=sqlite3_column_double(meta,4);
+            }
+        }
+        if (turn) {
+            bindKey(turn,sid);
+            if (sqlite3_step(turn)==SQLITE_ROW) {
+                s.phase=codexPhase(col(turn,0));
+                if(s.phase==Waiting)s.need=inputNeed(col(turn,0));
+                s.since=sqlite3_column_double(turn,2)?:sqlite3_column_double(turn,1)?:s.since;
+                if(calls){
+                    bindKey(calls,sid);
+                    if(sqlite3_step(calls)==SQLITE_ROW)s.toolCalls=@(sqlite3_column_int64(calls,0));
+                }
+            }
+        }
+        if(s.phase==Working && activity){
+            bindKey(activity,sid);
+            if(sqlite3_step(activity)==SQLITE_ROW){
+                double ended=sqlite3_column_double(activity,1)*0.001;
+                if(ended<=0 || NSDate.date.timeIntervalSince1970-ended<2.5)s.activity=verbs[col(activity,0)];
+            }
+        }
+        if(path){
+            bindKey(path,sid);
+            if(sqlite3_step(path)==SQLITE_ROW)s.context=codexContext(root,sid,col(path,0));
+        }
+        [result addObject:s];
+    }
+    sqlite3_finalize(path);
+    sqlite3_finalize(calls);
+    sqlite3_finalize(activity);
+    sqlite3_finalize(meta);sqlite3_finalize(turn);
+    sqlite3_close(state);sqlite3_close(history);
+    return ordered(result);
+}
+
+Roster *readRosterAfter(NSString *home,Roster *previous) {
+    Roster *r=[Roster new];
+    NSMutableArray *issues=[NSMutableArray array];
+    r.codex=readCodex(home,issues,previous,r);
+    r.claude=readClaude(home,issues);
+    r.warning=[issues componentsJoinedByString:@" · "];
+    updateTokenCosts(r);
+    return r;
+}
+
+Roster *readRoster(NSString *home) {
+    return readRosterAfter(home,nil);
+}
+
+BOOL observeTransitions(Roster *previous,Roster *next,NSTimeInterval now) {
+    BOOL freshRequest=NO;
+    if(!next)return NO;
+    for (int i=0;i<2;i++){
+        NSArray *old=i?previous.claude:previous.codex;
+        NSArray *fresh=i?next.claude:next.codex;
+        NSMutableDictionary *keys=[NSMutableDictionary dictionary];
+        for(Session *s in old)keys[s.key]=s;
+        for(Session *s in fresh){
+            Session *from=keys[s.key];
+            if(s.phase==Waiting){
+                BOOL continuing=from.phase==Waiting && from.need==s.need;
+                if(!continuing)freshRequest=YES;
+                if(s.codex)s.since=continuing?from.since:now;
+            }
+            if(s.phase!=Idle)continue;
+            if (from.phase==Working && s.since>0 && fabs(now-s.since)<20) s.completedAt=now;
+            else if (from.completedAt>0 && now-from.completedAt<8)s.completedAt=from.completedAt;
+        }
+    }
+    return freshRequest;
+}

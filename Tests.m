@@ -1,0 +1,575 @@
+#import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import "Board.h"
+#import "CodexMonitor.h"
+#import <sys/file.h>
+#import <sys/wait.h>
+#import <unistd.h>
+#import <sqlite3.h>
+#import <spawn.h>
+#import <util.h>
+#import <poll.h>
+
+#define REQUIRE(cond) do {if(!(cond)){fprintf(stderr,"FAIL at %d: %s\n",__LINE__,#cond); exit(1);}}while(0)
+static void dbExec(NSString *path, NSString *sql) {
+    sqlite3 *db=NULL;
+    REQUIRE(sqlite3_open(path.fileSystemRepresentation,&db)==SQLITE_OK);
+    REQUIRE(sqlite3_exec(db,sql.UTF8String,NULL,NULL,NULL)==SQLITE_OK);
+    REQUIRE(sqlite3_close(db)==SQLITE_OK);
+}
+static void save(NSString *path,NSDictionary *obj) {
+    NSData *data=[NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    REQUIRE([data writeToFile:path atomically:YES]);
+}
+static void append(NSString *path,NSDictionary *obj) {
+    NSFileHandle *f=[NSFileHandle fileHandleForWritingAtPath:path];
+    REQUIRE(f!=nil);
+    [f seekToEndOfFile];
+    [f writeData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [f writeData:[NSJSONSerialization dataWithJSONObject:obj options:0 error:nil]];
+    [f closeFile];
+}
+static NSDictionary *codexUsage(NSNumber *used,NSNumber *limit) {
+    return @{@"type":@"event_msg",@"payload":@{@"type":@"token_count",@"info":@{
+        @"total_token_usage":@{@"total_tokens":@253839382},@"model_context_window":limit,
+        @"last_token_usage":@{@"total_tokens":used,@"cached_input_tokens":@1000}}}};
+}
+static NSDictionary *claudeUsage(NSString *model,NSNumber *input) {
+    return @{@"type":@"assistant",@"message":@{@"role":@"assistant",@"model":model,@"usage":@{
+        @"input_tokens":input,@"cache_read_input_tokens":@183433,@"cache_creation_input_tokens":@399,@"output_tokens":@7000}}};
+}
+
+static void testContext(NSString *root) {
+    NSString *sid=NSUUID.UUID.UUIDString;
+    NSString *cx=[root stringByAppendingPathComponent:@".codex/sessions/2026/12/11"];
+    NSString *cl=[root stringByAppendingPathComponent:@".claude/projects/-tmp-atlas-ios"];
+    NSFileManager *fm=NSFileManager.defaultManager;
+    for(NSString *dir in @[cx,cl])REQUIRE([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *rollout=[cx stringByAppendingFormat:@"/rollout-123-%@.jsonl",sid];
+    NSString *project=[cl stringByAppendingFormat:@"/%@.jsonl",sid];
+    NSDictionary *registry=@{@"sessionId":sid,@"cwd":@"/tmp/atlas_ios"};
+    REQUIRE(!codexContext(root,sid,rollout) && !claudeContext(root,registry));
+    save(rollout,codexUsage(@232909,@258400));
+    ContextUsage *a=codexContext(root,sid,rollout);
+    REQUIRE([a.summary isEqual:@"232,909 / 258,400 tokens (90%)"]);
+    // A tool result can span several read blocks and quote a bogus counter.
+    NSString *padding=[@"q" stringByPaddingToLength:197000 withString:@"q" startingAtIndex:0];
+    append(rollout,@{@"type":@"response_item",@"payload":codexUsage(@1,@2),@"text":padding});
+    append(rollout,@{@"type":@"event_msg",@"payload":@{@"type":@"token_count",@"info":NSNull.null}});
+    REQUIRE([codexContext(root,sid,rollout).summary isEqual:a.summary]);
+    append(rollout,@{@"type":@"compacted",@"payload":@{}});
+    a=codexContext(root,sid,rollout);
+    REQUIRE(!a.used && a.window.integerValue==258400);
+    append(rollout,codexUsage(@27921,@258400));
+    REQUIRE(codexContext(root,sid,rollout).used.integerValue==27921);
+    append(rollout,codexUsage(@5,@828400));
+    a=codexContext(root,sid,rollout);
+    REQUIRE(a.used.integerValue==5 && a.window.integerValue==828400);
+    // An unfinished append must not replace the last coherent sample.
+    NSFileHandle *f=[NSFileHandle fileHandleForWritingAtPath:rollout];
+    [f seekToEndOfFile];
+    [f writeData:[@"\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"," dataUsingEncoding:NSUTF8StringEncoding]];
+    [f closeFile];
+    REQUIRE(codexContext(root,sid,rollout).used.integerValue==5);
+    save(rollout,codexUsage(@0,@258400));
+    REQUIRE([codexContext(root,sid,rollout).usedText isEqual:@"0"]);
+    REQUIRE(!codexContext(root,sid,project));
+    REQUIRE(!codexContext(root,NSUUID.UUID.UUIDString,rollout));
+    puts("PASS  Codex tokens • latest request, cache, large rows, compaction, resize, partial writes and replacement");
+
+    save(project,claudeUsage(@"claude-fable-5-2",@2));
+    a=claudeContext(root,registry);
+    REQUIRE([a.summary isEqual:@"183,834 / 1,000,000 tokens (18%)"]);
+    NSMutableDictionary *side=[claudeUsage(@"claude-sonnet-4-6",@100) mutableCopy];
+    side[@"isSidechain"]=@YES;append(project,side);
+    append(project,claudeUsage(@"<synthetic>",@20));
+    append(project,claudeUsage(@"claude-fable-5-2",@(-1)));
+    REQUIRE([claudeContext(root,registry).summary isEqual:a.summary]);
+    append(project,@{@"type":@"system",@"subtype":@"compact_boundary",@"compactMetadata":@{@"postTokens":@22971}});
+    append(project,@{@"type":@"user",@"isCompactSummary":@YES,@"content":padding});
+    a=claudeContext(root,registry);
+    REQUIRE(a.used.integerValue==22971 && a.window.integerValue==1000000);
+    append(project,claudeUsage(@"claude-sonnet-4-6",@6));
+    a=claudeContext(root,registry);
+    REQUIRE(a.used.integerValue==183838 && a.window.integerValue==200000);
+    append(project,claudeUsage(@"claude-sonnet-4-6[1m]",@6));
+    REQUIRE(claudeContext(root,registry).window.integerValue==1000000);
+    NSDictionary *moved=@{@"sessionId":sid,@"cwd":@"/another/path",@"contextWindowSize":@300000};
+    REQUIRE([claudeContext(root,moved).summary isEqual:@"183,838 / 300,000 tokens (61%)"]);
+    append(project,claudeUsage(@"other",@1));
+    REQUIRE([claudeContext(root,registry).summary isEqual:@"183,833 / — tokens"]);
+    append(project,@{@"type":@"system",@"subtype":@"compact_boundary"});
+    REQUIRE(!claudeContext(root,registry).used);
+    REQUIRE(!claudeContext(root,@{@"sessionId":@"../../outside"}));
+    puts("PASS  Claude tokens • cache reads + writes, sidechains, compaction, models, unknowns and moved sessions");
+
+    NSDictionary *prompt=@{@"type":@"user",@"promptId":@"first",@"message":@{@"role":@"user",@"content":@"Test"}};
+    NSDictionary *tools=@{@"type":@"assistant",@"message":@{@"role":@"assistant",@"content":@[
+        @{@"type":@"tool_use",@"id":@"c1"},@{@"type":@"tool_use",@"id":@"c2"},@{@"type":@"text"}]}};
+    append(project,prompt);
+    append(project,tools);append(project,tools);
+    append(project,@{@"type":@"user",@"message":@{@"role":@"user",@"content":@[@{@"type":@"tool_result"}]}});
+    append(project,@{@"type":@"assistant",@"isSidechain":@YES,@"message":@{@"content":@[@{@"type":@"tool_use",@"id":@"sub"}]}});
+    append(project,claudeUsage(@"claude-fable-5-2",@5));
+    append(project,@{@"type":@"system",@"subtype":@"compact_boundary",@"compactMetadata":@{@"postTokens":@1010}});
+    append(project,@{@"type":@"user",@"isCompactSummary":@YES,@"message":@{@"role":@"user",@"content":@"Summary"}});
+    a=claudeContext(root,registry);
+    REQUIRE(a.toolCalls.integerValue==2 && !a.partialTools && a.used.integerValue==1010);
+    append(project,prompt);
+    a=claudeContext(root,registry);
+    REQUIRE([a.toolCalls isEqual:@0] && a.used.integerValue==1010);
+    append(project,tools);
+    REQUIRE(claudeContext(root,moved).toolCalls.integerValue==2);
+    puts("PASS  Claude calls • count unique tools, ignore results, preserve across compaction and reset at new prompt");
+}
+static NSDictionary *usage(long long in,long long cached,long long write,long long out){
+    return @{@"input_tokens":@(in),@"cached_input_tokens":@(cached),@"cache_write_input_tokens":@(write),
+             @"output_tokens":@(out),@"reasoning_output_tokens":@(out/2),@"total_tokens":@(in+out)};
+}
+static NSDictionary *bill(NSDictionary *total,NSDictionary *last){
+    return @{@"type":@"event_msg",@"payload":@{@"type":@"token_count",@"info":@{
+        @"model_context_window":@828400,@"last_token_usage":last,@"total_token_usage":total}}};
+}
+static NSDictionary *message(NSString *model,NSString *mid,NSNumber *input,NSNumber *output){
+    return @{@"type":@"assistant",@"message":@{@"role":@"assistant",@"model":model,@"id":mid,@"usage":@{
+        @"input_tokens":input,@"output_tokens":output,@"cache_read_input_tokens":@50000,
+        @"cache_creation_input_tokens":@10000,@"cache_creation":@{@"ephemeral_1h_input_tokens":@7000,
+        @"ephemeral_5m_input_tokens":@3000}}}};
+}
+static void testCosts(NSString *root){
+    NSString *sid=NSUUID.UUID.UUIDString;
+    Roster *r=[Roster new];
+    Session *s=[Session new];s.codex=YES;s.key=sid;s.model=@"gpt-6.3-astra";r.codex=@[s];
+    NSString *file=[root stringByAppendingFormat:@"/.codex/sessions/rollout-%@.jsonl",sid];
+    save(file,@{@"type":@"turn_context",@"payload":@{@"model":s.model}});
+    s.context=codexContext(root,sid,file);
+    updateTokenCosts(r);REQUIRE(!s.cost);
+    NSDictionary *first=bill(usage(272000,200000,2000,1000),usage(272000,200000,2000,1000));
+    append(file,first);append(file,first);
+    updateTokenCosts(r);
+    // $0.56 uncached, $0.08 cached, $0.02 writes, $0.04 output including reasoning.
+    REQUIRE(fabs(s.cost.dollars-.70)<1e-9 && s.cost.requests==1 && !s.cost.partial);
+    updateTokenCosts(r);REQUIRE([s.cost.amount isEqual:@"$0.70"]);
+    append(file,@{@"type":@"compacted"});
+    append(file,bill(usage(544000,400000,4000,2000),usage(272000,200000,2000,1000)));
+    updateTokenCosts(r);REQUIRE(fabs(s.cost.dollars-1.40)<1e-9);
+    append(file,bill(usage(844000,600000,4000,3000),usage(300000,200000,0,1000)));
+    updateTokenCosts(r);REQUIRE(fabs(s.cost.dollars-3.22)<1e-9 && s.cost.requests==3);
+    append(file,@{@"type":@"turn_context",@"payload":@{@"model":@"gpt-6.2-sol"}});
+    append(file,bill(usage(854000,600000,4000,3000),usage(10000,0,0,0)));
+    updateTokenCosts(r);REQUIRE(fabs(s.cost.dollars-3.24)<1e-9 && !s.cost.partial);
+    append(file,@{@"type":@"turn_context",@"payload":@{@"model":@"unknown"}});
+    append(file,bill(usage(855000,600000,4000,3000),usage(1000,0,0,0)));
+    updateTokenCosts(r);REQUIRE([s.cost.amount isEqual:@"$3.24+"] && s.cost.requests==4);
+    save(file,bill(usage(1,0,0,1),usage(1,0,0,1)));
+    updateTokenCosts(r);REQUIRE([s.cost.amount isEqual:@"<$0.01"] && s.cost.requests==1);
+    NSFileHandle *out=[NSFileHandle fileHandleForWritingAtPath:file];
+    [out seekToEndOfFile];
+    NSData *event=[NSJSONSerialization dataWithJSONObject:bill(usage(10001,0,0,1),usage(10000,0,0,0)) options:0 error:nil];
+    [out writeData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [out writeData:[event subdataWithRange:NSMakeRange(0,event.length/2)]];
+    updateTokenCosts(r);REQUIRE(s.cost.requests==1 && !s.cost.partial);
+    [out writeData:[event subdataWithRange:NSMakeRange(event.length/2,event.length-event.length/2)]];
+    [out closeFile];updateTokenCosts(r);
+    REQUIRE([s.cost.amount isEqual:@"$0.08"] && s.cost.requests==2);
+    puts("PASS  Codex cost • cache rates, reasoning, duplicate snapshots, compaction, long prompts, model changes and split writes");
+
+    Session *t=[Session new];t.key=NSUUID.UUID.UUIDString;r.claude=@[t];
+    NSString *log=[root stringByAppendingFormat:@"/.claude/projects/-tmp-atlas-ios/%@.jsonl",t.key];
+    NSString *dir=[log.stringByDeletingPathExtension stringByAppendingPathComponent:@"subagents"];
+    REQUIRE([NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *child=[dir stringByAppendingPathComponent:@"agent-demo.jsonl"];
+    NSDictionary *record=message(@"claude-fable-5-2",@"a",@1000,@1000);
+    save(log,record);append(log,record);append(log,message(@"<synthetic>",@"ignore",@300,@5));
+    t.context=claudeContext(root,@{@"sessionId":t.key,@"cwd":@"/tmp/atlas_ios"});
+    updateTokenCosts(r);
+    // 0.008 input + 0.01 reads + 0.03 short writes + 0.112 long writes + 0.04 output.
+    REQUIRE(fabs(t.cost.dollars-.20)<1e-9 && t.cost.requests==1 && !t.cost.partial);
+    save(child,record);
+    append(child,message(@"claude-opus-5-5",@"b",@1000,@1000));
+    updateTokenCosts(r);
+    REQUIRE(fabs(t.cost.dollars-.305)<1e-9 && fabs(t.cost.childDollars-.105)<1e-9 && t.cost.requests==2);
+    append(log,message(@"claude-fable-5-2",@"a",@1000,@2000));
+    updateTokenCosts(r);REQUIRE(fabs(t.cost.dollars-.345)<1e-9 && t.cost.requests==2);
+    append(child,message(@"claude-haiku-5-5",@"c",@40001,@100));
+    updateTokenCosts(r);REQUIRE(fabs(t.cost.dollars-(.345+.0316255))<1e-9 && t.cost.requests==3);
+    append(log,message(@"claude-unrecognized",@"d",@4000,@10));
+    updateTokenCosts(r);REQUIRE(t.cost.partial && t.cost.requests==3);
+    REQUIRE(s.cost.requests==2);
+    updateTokenCosts([Roster new]);updateTokenCosts(r);
+    REQUIRE(t.cost.partial && t.cost.requests==3 && s.cost.requests==2);
+    puts("PASS  Claude cost • split cache lifetimes, duplicate messages, subagents, revised totals and reopening");
+}
+static NSArray *examples(BOOL codex,NSUInteger n) {
+    NSMutableArray *agents=[NSMutableArray array];
+    NSArray *names=@[@"Agent Display",@"Service API",@"Atlas iOS",@"Dashboard Web",@"PCB",@"P&L",@"Atlas Web",@"An unusually long session name that needs trimming"];
+    for (NSUInteger i=0;i<n;i++) {
+        Session *s=[Session new];
+        s.codex=codex;
+        s.phase=(Phase)((i+(codex?3:1))%7);
+        s.label=names[i%names.count];
+        s.tag=[NSString stringWithFormat:codex?@"C%03lu":@"T%02lu",i];
+        s.key=s.tag;s.since=1797129000-i*30000;
+        s.need=s.phase==Waiting?(codex?ReviewApproval:AnswerQuestion):NoInput;
+        s.toolCalls=@(i*17+2);
+        if(i%7!=6)s.cost=[[SessionCost alloc] initWithDollars:i==2?1289.22:i==1?392.28:22.34
+                                                   child:0 requests:144 partial:i==4];
+        NSArray *samples=@[@232909,@25839,@0,@196362,@400000,@999999,@1000000];
+        if(i%8!=7)s.context=[[ContextUsage alloc] initWithUsed:samples[i%7] window:codex&&i%7<4?@258400:@1000000];
+        [agents addObject:s];
+    }
+    return agents;
+}
+static void verifyRender(int clients,int claude,NSInteger frame) {
+    Roster *r=[Roster new];r.claude=examples(NO,claude);r.codex=examples(YES,clients);
+    observeTransitions(nil,r,1797129032);
+    CGImageRef screen=drawBoard(r,1797129032,frame);
+    REQUIRE(screen && CGImageGetWidth(screen)==1920 && CGImageGetHeight(screen)==480);
+    NSString *file=[NSString stringWithFormat:@"build/sample-%d-%d-%ld.png",clients,claude,(long)frame];
+    REQUIRE([encodeFrame(screen,NO) writeToFile:file atomically:YES]);
+    NSData *jpeg=encodeFrame(screen,YES);
+    REQUIRE(jpeg.length<512000 && jpeg.length>1000);
+    CGImageSourceRef src=CGImageSourceCreateWithData((__bridge CFDataRef)jpeg,NULL);
+    REQUIRE(src);
+    CGImageRef out=CGImageSourceCreateImageAtIndex(src,0,NULL);
+    REQUIRE(out && CGImageGetWidth(out)==480 && CGImageGetHeight(out)==1920);
+    REQUIRE(CGImageGetBitsPerComponent(out)==8);
+    CGImageRelease(out);CFRelease(src);CGImageRelease(screen);
+    r.hideTools=YES;
+    screen=drawBoard(r,1797129032,frame);
+    REQUIRE(screen && encodeFrame(screen,YES).length<512000);
+    if(clients==2 && claude==3)
+        REQUIRE([encodeFrame(screen,NO) writeToFile:@"build/no-tools.png" atomically:YES]);
+    CGImageRelease(screen);
+}
+static NSData *banner(Roster *roster,double now,NSString *example) {
+    CGImageRef board=drawBoard(roster,now,0);
+    CGImageRef section=CGImageCreateWithImageInRect(board,CGRectMake(0,0,1659,79));
+    if(example)REQUIRE([encodeFrame(board,NO) writeToFile:example atomically:YES]);
+    NSData *data=encodeFrame(section,NO);
+    CGImageRelease(section);CGImageRelease(board);
+    return data;
+}
+static void testBanners(void) {
+    Roster *r=[Roster new];r.codex=examples(YES,3);r.claude=examples(NO,3);
+    double now=1797129032;
+    Session *first=r.codex[1],*second=r.claude[2];
+    first.since=now-65;
+    r.codex.lastObject.phase=Working;
+    second.phase=Waiting;second.need=AnswerQuestion;second.since=now-17;
+    REQUIRE(r.waiting.count==2);
+    // A constant animation frame models reduced motion. Both requests must still surface.
+    NSData *a=banner(r,now,@"build/approval-example.png");
+    NSData *b=banner(r,now+4,@"build/question-example.png");
+    REQUIRE(![a isEqual:b] && [a isEqual:banner(r,now+8,nil)]);
+    r.hideTools=YES;
+    REQUIRE([b isEqual:banner(r,now+4,nil)]);
+    first.phase=Working;
+    REQUIRE(r.waiting.count==1 && r.waiting.firstObject==second);
+    REQUIRE(![banner(r,now,nil) isEqual:a]);
+    second.phase=Idle;
+    REQUIRE(!r.waiting.count);
+    puts("PASS  Banner • multiple prompts rotate, hidden tool count, reduced motion, and clearing");
+}
+static void testSessions(NSString *root) {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *cdir=[root stringByAppendingPathComponent:@".claude/sessions"];
+    NSString *xdir=[root stringByAppendingPathComponent:@".codex/thread-writer-locks"];
+    for (NSString *d in @[cdir,xdir]) REQUIRE([fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]);
+    REQUIRE(readRoster(root).count==0);
+    // Use a disposable child process with a pipe as its lifetime. No real agent is launched or touched.
+    int stream[2];REQUIRE(pipe(stream)==0);
+    pid_t child;
+    posix_spawn_file_actions_t acts;
+    posix_spawn_file_actions_init(&acts);
+    posix_spawn_file_actions_adddup2(&acts,stream[0],STDIN_FILENO);
+    posix_spawn_file_actions_addclose(&acts,stream[1]);
+    posix_spawn_file_actions_addclose(&acts,stream[0]);
+    char *args[]={"/bin/cat",NULL};
+    REQUIRE(posix_spawn(&child,"/bin/cat",&acts,NULL,args,NULL)==0);
+    posix_spawn_file_actions_destroy(&acts);
+    close(stream[0]);
+    NSString *cp=[cdir stringByAppendingFormat:@"/%d.json",child];
+    NSMutableDictionary *m=[@{@"pid":@(child),@"cwd":@"/tmp/atlas-ios",@"name":@"do not show automatic chat content",@"nameSource":@"auto",@"status":@"idle",@"statusUpdatedAt":@1797129032000,@"sessionId":NSUUID.UUID.UUIDString} mutableCopy];
+    NSString *project=[root stringByAppendingFormat:@"/.claude/projects/-tmp-atlas-ios/%@.jsonl",m[@"sessionId"]];
+    save(project,claudeUsage(@"claude-fable-5-2",@2));
+    save(cp,m);
+    Roster *r=readRoster(root);
+    REQUIRE(r.count==1 && r.claude.firstObject.phase==Idle);
+    REQUIRE([r.claude.firstObject.label isEqual:@"Atlas iOS"]);
+    REQUIRE(r.claude.firstObject.since==1797129032);
+    REQUIRE(r.claude.firstObject.context.used.integerValue==183834);
+    m[@"status"]=@"busy";save(cp,m);
+    REQUIRE([readRoster(root) countFor:Working]==1);
+    Roster *active=readRoster(root);
+    observeTransitions(nil,active,1797129032);
+    m[@"status"]=@"idle";save(cp,m);
+    Roster *done=readRoster(root);
+    observeTransitions(active,done,1797129033);
+    REQUIRE(done.claude.firstObject.completedAt==1797129033);
+    Roster *soon=readRoster(root);
+    observeTransitions(done,soon,1797129037);
+    REQUIRE(soon.claude.firstObject.completedAt==1797129033);
+    Roster *later=readRoster(root);
+    observeTransitions(soon,later,1797129042);
+    REQUIRE(!later.claude.firstObject.completedAt);
+    puts("PASS  Completion • appears only on a fresh working-to-idle transition, then clears");
+    m[@"status"]=@"waiting";m[@"waitingFor"]=@"input needed";save(cp,m);
+    Roster *question=readRoster(root);
+    REQUIRE(question.waiting.count==1 && question.waiting.firstObject.need==AnswerQuestion);
+    REQUIRE([question.waiting.firstObject.actionText isEqual:@"Answer question"]);
+    REQUIRE(observeTransitions(later,question,1797129043));
+    REQUIRE(!observeTransitions(question,readRoster(root),1797129044));
+    m[@"waitingFor"]=@"permission prompt";save(cp,m);
+    Roster *approval=readRoster(root);
+    REQUIRE(approval.waiting.firstObject.need==ReviewApproval);
+    REQUIRE(observeTransitions(question,approval,1797129045));
+    m[@"waitingFor"]=@"sandbox request";save(cp,m);
+    REQUIRE(readRoster(root).waiting.firstObject.need==ReviewApproval);
+    m[@"waitingFor"]=@"dialog open";save(cp,m);
+    REQUIRE(readRoster(root).waiting.firstObject.need==CheckDialog);
+    m[@"waitingFor"]=@"private unknown text";save(cp,m);
+    REQUIRE([readRoster(root).waiting.firstObject.actionText isEqual:@"Check terminal"]);
+    m[@"status"]=@"idle";save(cp,m);
+    REQUIRE(!readRoster(root).waiting.count);
+    m[@"status"]=@"shell";save(cp,m);
+    REQUIRE([readRoster(root) countFor:Shell]==1);
+    for (NSString *end in @[@"closed",@"EXITED",@"terminated",@"killed",@"dead",@"shutdown"]) {
+        m[@"status"]=end;save(cp,m);
+        REQUIRE(!readRoster(root).count);
+    }
+    m[@"status"]=@"idle";
+    m[@"procStart"]=@"Mon Jan  1 00:00:00 2024";save(cp,m);
+    REQUIRE(!readRoster(root).count);
+    m[@"procStart"]=@"unavailable";
+    m[@"startedAt"]=@((NSDate.date.timeIntervalSince1970-60)*1000);save(cp,m);
+    REQUIRE(!readRoster(root).count);
+    m[@"startedAt"]=@(NSDate.date.timeIntervalSince1970*1000);save(cp,m);
+    REQUIRE([readRoster(root) countFor:Idle]==1);
+    close(stream[1]);REQUIRE(waitpid(child,NULL,0)==child);
+    REQUIRE(readRoster(root).count==0);
+    puts("PASS  Claude • idle, working, needs input, shell, exit, stale metadata and PID reuse");
+
+    NSString *sid=NSUUID.UUID.UUIDString;
+    NSString *lp=[xdir stringByAppendingFormat:@"/%@.lock",sid];
+    NSString *state=[root stringByAppendingPathComponent:@".codex/state_5.sqlite"];
+    NSString *history=[root stringByAppendingPathComponent:@".codex/thread_history_1.sqlite"];
+    dbExec(state,[NSString stringWithFormat:@"CREATE TABLE threads(id,cwd,name,agent_nickname,created_at,updated_at,source,model); INSERT INTO threads VALUES('%@','/tmp/demo','Demo',NULL,1223,1234,'cli','local')",sid]);
+    dbExec(history,[NSString stringWithFormat:@"CREATE TABLE thread_turns(thread_id,status,started_at,completed_at,rollout_ordinal,turn_id);INSERT INTO thread_turns VALUES('%@','inProgress',1234,NULL,0,'live');CREATE TABLE thread_items(thread_id,turn_id,item_type,completed_at_ms,rollout_ordinal);INSERT INTO thread_items SELECT thread_id,'live','commandExecution',NULL,1 FROM thread_turns",sid]);
+    int fd=open(lp.fileSystemRepresentation,O_CREAT|O_RDWR,0600);REQUIRE(fd>=0);
+    REQUIRE(readRoster(root).count==0);
+    REQUIRE(flock(fd,LOCK_EX|LOCK_NB)==0);
+    r=readRoster(root);
+    REQUIRE(r.count==1 && r.codex.firstObject.phase==Working);
+    REQUIRE([r.codex.firstObject.label isEqual:@"Demo"]);
+    REQUIRE([r.codex.firstObject.activity isEqual:@"Running"]);
+    REQUIRE([r.codex.firstObject.toolCalls isEqual:@1]);
+    REQUIRE(!r.codex.firstObject.context);
+    NSString *log=[root stringByAppendingFormat:@"/.codex/sessions/rollout-%@.jsonl",sid];
+    save(log,codexUsage(@28000,@258400));
+    dbExec(state,[NSString stringWithFormat:@"ALTER TABLE threads ADD COLUMN rollout_path;UPDATE threads SET rollout_path='%@'",log]);
+    REQUIRE(readRoster(root).codex.firstObject.context.used.integerValue==28000);
+    append(log,codexUsage(@30390,@258400));
+    REQUIRE(readRoster(root).codex.firstObject.context.used.integerValue==30390);
+    dbExec(history,@"UPDATE thread_items SET item_type='fileChange'");
+    REQUIRE([readRoster(root).codex.firstObject.activity isEqual:@"Editing"]);
+    dbExec(history,@"INSERT INTO thread_items SELECT thread_id,'live','reasoning',NULL,2 FROM thread_turns;"
+                   "INSERT INTO thread_items SELECT thread_id,'live','webSearch',NULL,3 FROM thread_turns;"
+                   "INSERT INTO thread_items SELECT thread_id,'live','agentMessage',NULL,4 FROM thread_turns");
+    REQUIRE([readRoster(root).codex.firstObject.toolCalls isEqual:@2]);
+    NSDictionary *needsApproval=@{@"type":@"active",@"activeFlags":@[@"waitingOnApproval"]};
+    NSDictionary *needsAnswer=@{@"type":@"active",@"activeFlags":@[@"waitingOnUserInput"]};
+    Roster *request=readRoster(root);
+    applyCodexStatus(request.codex.firstObject,needsApproval);
+    REQUIRE(request.waiting.firstObject.need==ReviewApproval);
+    REQUIRE(observeTransitions(r,request,2000));
+    REQUIRE(request.waiting.firstObject.since==2000);
+    Roster *same=readRoster(root);
+    applyCodexStatus(same.codex.firstObject,needsApproval);
+    REQUIRE(!observeTransitions(request,same,2010));
+    REQUIRE(same.waiting.firstObject.since==2000);
+    Roster *another=readRoster(root);
+    applyCodexStatus(another.codex.firstObject,needsAnswer);
+    REQUIRE(observeTransitions(same,another,2020) && another.waiting.firstObject.since==2020);
+    REQUIRE(another.waiting.firstObject.need==AnswerQuestion);
+    Roster *resolved=readRoster(root);
+    applyCodexStatus(resolved.codex.firstObject,@{@"type":@"active",@"activeFlags":@[]});
+    REQUIRE(!observeTransitions(another,resolved,2021) && !resolved.waiting.count);
+    REQUIRE(resolved.codex.firstObject.phase==Working && resolved.codex.firstObject.since==1234);
+    applyCodexStatus(resolved.codex.firstObject,@{@"type":@"idle",@"activeFlags":@[@"waitingOnApproval"]});
+    applyCodexStatus(resolved.codex.firstObject,@{@"type":@"active",@"activeFlags":NSNull.null});
+    REQUIRE(!resolved.waiting.count);
+    CodexMonitor *absent=[[CodexMonitor alloc] initWithSocketPath:[root stringByAppendingPathComponent:@"missing.sock"]];
+    REQUIRE(![absent refresh:resolved.codex] && resolved.codex.firstObject.phase==Working);
+    dbExec(history,@"UPDATE thread_turns SET status='waitingForApproval'");
+    REQUIRE(readRoster(root).waiting.firstObject.need==ReviewApproval);
+    dbExec(history,@"UPDATE thread_turns SET status='waitingForInput'");
+    REQUIRE(readRoster(root).waiting.firstObject.need==AnswerQuestion);
+    puts("PASS  Requests • active flags, approval, question, stable timer, single chime trigger, clear and offline fallback");
+    dbExec(history,@"UPDATE thread_turns SET status='completed',completed_at=1235");
+    REQUIRE([readRoster(root) countFor:Idle]==1);
+    REQUIRE([readRoster(root).codex.firstObject.toolCalls isEqual:@2]);
+    dbExec(history,[NSString stringWithFormat:@"INSERT INTO thread_turns VALUES('%@','inProgress',1240,NULL,1,'next')",sid]);
+    REQUIRE([readRoster(root) countFor:Working]==1);
+    REQUIRE(!readRoster(root).codex.firstObject.activity.length);
+    REQUIRE([readRoster(root).codex.firstObject.toolCalls isEqual:@0]);
+    close(fd);
+    REQUIRE(readRoster(root).count==0);
+    puts("PASS  Codex • stale file excluded, live lock, working, idle, new turn, writer exit");
+}
+
+// A new pseudo-terminal and a private copy of the test executable stand in
+// for a CLI. The parent plays the long-lived server and keeps every lock.
+typedef struct {pid_t pid;int tty;} TestTerminal;
+static TestTerminal launchTerminal(NSString *dir,NSString *exe) {
+    const char *cwd=dir.fileSystemRepresentation,*path=exe.fileSystemRepresentation;
+    int tty;
+    pid_t pid=forkpty(&tty,NULL,NULL,NULL);
+    if (!pid) {
+        if (chdir(cwd)==0) execl(path,path,"--test-terminal",NULL);
+        _exit(127);
+    }
+    REQUIRE(pid>1);
+    REQUIRE(fcntl(tty,F_SETFD,FD_CLOEXEC)==0);
+    struct pollfd fd={.fd=tty,.events=POLLIN};
+    char ready=0;
+    REQUIRE(poll(&fd,1,5000)>0 && read(tty,&ready,1)==1 && ready=='!');
+    return (TestTerminal){pid,tty};
+}
+static void exitTerminal(TestTerminal term,BOOL force) {
+    if (force) REQUIRE(kill(term.pid,SIGKILL)==0);
+    else REQUIRE(write(term.tty,"\n",1)==1);
+    siginfo_t info={0};
+    REQUIRE(waitid(P_PID,term.pid,&info,WEXITED|WNOWAIT)==0);
+    REQUIRE(info.si_pid==term.pid);
+    REQUIRE(force?info.si_code==CLD_KILLED:info.si_code==CLD_EXITED);
+}
+static void reapTerminal(TestTerminal term) {
+    REQUIRE(waitpid(term.pid,NULL,0)==term.pid);
+    close(term.tty);
+}
+static int holdWriter(NSString *root,NSString *sid,NSString *status) {
+    NSString *state=[root stringByAppendingPathComponent:@".codex/state_5.sqlite"];
+    NSString *history=[root stringByAppendingPathComponent:@".codex/thread_history_1.sqlite"];
+    NSString *dir=[root stringByReplacingOccurrencesOfString:@"'" withString:@"''"];
+    dbExec(state,[NSString stringWithFormat:@"INSERT INTO threads(id,cwd,created_at,updated_at,source,model,originator,archived) "
+        "VALUES('%@','%@',1223,1234,'vscode','local','codex-tui',0)",sid,dir]);
+    dbExec(history,[NSString stringWithFormat:@"INSERT INTO thread_turns VALUES('%@','%@',1234,NULL,0,'live')",sid,status]);
+    NSString *lp=[root stringByAppendingFormat:@"/.codex/thread-writer-locks/%@.lock",sid];
+    int fd=open(lp.fileSystemRepresentation,O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC,0600);
+    REQUIRE(fd>=0 && flock(fd,LOCK_EX|LOCK_NB)==0);
+    return fd;
+}
+static NSData *fixedFrame(Roster *r) {
+    // Freeze the animation and clock to compare the actual USB payload.
+    CGImageRef board=drawBoard(r,1797129032,0);
+    REQUIRE(board);
+    NSData *jpeg=encodeFrame(board,YES);
+    CGImageRelease(board);
+    REQUIRE(jpeg.length>1000);
+    return jpeg;
+}
+static void testTerminalExits(NSString *root) {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *exe=[root stringByAppendingPathComponent:@"codex"];
+    REQUIRE([fm copyItemAtPath:NSBundle.mainBundle.executablePath toPath:exe error:nil]);
+    NSString *state=[root stringByAppendingPathComponent:@".codex/state_5.sqlite"];
+    dbExec(state,@"ALTER TABLE threads ADD COLUMN originator;ALTER TABLE threads ADD COLUMN archived;");
+    NSString *markers=[root stringByAppendingPathComponent:@".codex/tui-thread-reference-capabilities"];
+    REQUIRE([fm createDirectoryAtPath:markers withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSData *empty=fixedFrame(readRoster(root));
+    NSString *a=NSUUID.UUID.UUIDString,*b=NSUUID.UUID.UUIDString;
+    NSString *ma=[markers stringByAppendingPathComponent:a],*mb=[markers stringByAppendingPathComponent:b];
+    TestTerminal first=launchTerminal(root,exe);
+    int lockA=holdWriter(root,a,@"completed");
+    REQUIRE([NSData.data writeToFile:ma atomically:YES]);
+    Roster *one=readRoster(root);
+    REQUIRE(one.count==1 && [one.codex.firstObject.key isEqual:a] && [one countFor:Idle]==1);
+    NSData *single=fixedFrame(one);
+    REQUIRE(![single isEqual:empty]);
+    TestTerminal second=launchTerminal(root,exe);
+    int lockB=holdWriter(root,b,@"waitingForApproval");
+    REQUIRE([NSData.data writeToFile:mb atomically:YES]);
+    Roster *two=readRosterAfter(root,one);
+    REQUIRE(two.count==2 && [two.waiting.firstObject.key isEqual:b]);
+    REQUIRE(![fixedFrame(two) isEqual:single]);
+    REQUIRE(readRoster(root).codex.count==2);
+    exitTerminal(second,YES);
+    Roster *survivor=readRosterAfter(root,two);
+    REQUIRE(!survivor.waiting.count && survivor.count==1 && [survivor.codex.firstObject.key isEqual:a]);
+    REQUIRE(!observeTransitions(two,survivor,NSDate.date.timeIntervalSince1970));
+    REQUIRE([fixedFrame(survivor) isEqual:single]);
+    reapTerminal(second);
+    REQUIRE([readRoster(root).codex.firstObject.key isEqual:a]);
+    REQUIRE(readRosterAfter(root,survivor).count==1);
+    NSString *offline=[state stringByAppendingString:@".offline"];
+    REQUIRE([fm moveItemAtPath:state toPath:offline error:nil]);
+    Roster *interrupted=readRosterAfter(root,survivor);
+    REQUIRE(interrupted.count==1 && [interrupted.codex.firstObject.key isEqual:a]);
+    REQUIRE(interrupted.warning.length>0);
+    REQUIRE([fm moveItemAtPath:offline toPath:state error:nil]);
+    exitTerminal(first,NO);
+    Roster *none=readRosterAfter(root,interrupted);
+    REQUIRE(!none.count && [fixedFrame(none) isEqual:empty]);
+    reapTerminal(first);
+    REQUIRE(!readRoster(root).count);
+    // A replacement process in the same directory cannot revive an old card.
+    TestTerminal replacement=launchTerminal(root,exe);
+    REQUIRE(!readRosterAfter(root,none).count && !readRoster(root).count);
+    REQUIRE([NSData.data writeToFile:mb atomically:YES]);
+    Roster *resumed=readRosterAfter(root,none);
+    REQUIRE(resumed.count==1 && [resumed.codex.firstObject.key isEqual:b]);
+    dbExec(state,[NSString stringWithFormat:@"UPDATE threads SET archived=1 WHERE id='%@'",b]);
+    REQUIRE(!readRosterAfter(root,resumed).count);
+    dbExec(state,[NSString stringWithFormat:@"UPDATE threads SET archived=0 WHERE id='%@'",b]);
+    dbExec([root stringByAppendingPathComponent:@".codex/thread_history_1.sqlite"],@"UPDATE thread_turns SET status='inProgress'");
+    Roster *working=readRosterAfter(root,resumed);
+    REQUIRE(working.count==1 && [working countFor:Working]==1);
+    exitTerminal(replacement,YES);
+    REQUIRE(!readRosterAfter(root,working).count);
+    reapTerminal(replacement);
+    REQUIRE(!readRoster(root).count);
+    // A different kind of client still follows its own held lock.
+    dbExec(state,[NSString stringWithFormat:@"UPDATE threads SET originator='desktop' WHERE id='%@'",b]);
+    REQUIRE([fm removeItemAtPath:mb error:nil]);
+    REQUIRE(readRoster(root).count==1 && [readRoster(root).codex.firstObject.key isEqual:b]);
+    close(lockA);close(lockB);
+    REQUIRE(!readRoster(root).count);
+    puts("PASS  Codex terminals • shared daemon, siblings, exit, SIGKILL, zombies, stale locks, resume, archive and desktop");
+
+    TestTerminal claude=launchTerminal(root,exe);
+    NSString *cp=[root stringByAppendingFormat:@"/.claude/sessions/%d.json",claude.pid];
+    save(cp,@{@"pid":@(claude.pid),@"cwd":root,@"sessionId":NSUUID.UUID.UUIDString,@"status":@"waiting"});
+    Roster *alert=readRoster(root);
+    REQUIRE(alert.count==1 && alert.waiting.count==1);
+    REQUIRE(![fixedFrame(alert) isEqual:empty]);
+    exitTerminal(claude,YES);
+    Roster *gone=readRosterAfter(root,alert);
+    REQUIRE(!gone.count && !gone.waiting.count);
+    REQUIRE([fixedFrame(gone) isEqual:empty]);
+    reapTerminal(claude);
+    REQUIRE(!readRoster(root).count && [fm fileExistsAtPath:cp]);
+    puts("PASS  Claude terminals • SIGKILL clears waiting alert before reaping, even with registry still present");
+    puts("PASS  USB frames • single-agent and empty screens match byte-for-byte after exits");
+}
+int main(int argc,const char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--test-terminal")) {
+        char c;
+        return write(STDOUT_FILENO,"!",1)==1 && read(STDIN_FILENO,&c,1)==1 ? 0 : 1;
+    }
+    @autoreleasepool{
+        NSString *root=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        testContext(root);
+        testCosts(root);
+        testSessions(root);
+        testTerminalExits(root);
+        testBanners();
+        REQUIRE([NSFileManager.defaultManager removeItemAtPath:root error:nil]);
+        verifyRender(2,8,1);verifyRender(2,3,2);verifyRender(1,1,20);verifyRender(0,0,5);
+        verifyRender(3,3,45);verifyRender(3,4,60);
+        verifyRender(3,9,0);verifyRender(3,9,129);verifyRender(0,12,3);verifyRender(8,4,61);
+        verifyRender(1,17,0);verifyRender(1,17,121);verifyRender(13,15,245);
+        puts("PASS  Layouts • original, five, two, zero, 12, multiple pages and USB frame geometry");
+    }
+    return 0;
+}

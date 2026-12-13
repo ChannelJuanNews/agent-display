@@ -1,0 +1,14 @@
+#import <Foundation/Foundation.h>
+
+// A snapshot of the context in use. A missing count is different from zero.
+@interface ContextUsage : NSObject
+@property(readonly) NSNumber *used, *window;
+@property(readonly) NSNumber *toolCalls;
+@property(readonly) BOOL partialTools;
+@property(readonly) NSString *usedText, *windowText, *summary;
+@property(readonly,copy) NSString *sourceFile;
+- (instancetype)initWithUsed:(NSNumber *)used window:(NSNumber *)window;
+@end
+
+ContextUsage *codexContext(NSString *home, NSString *sessionID, NSString *rollout);
+ContextUsage *claudeContext(NSString *home, NSDictionary *registry);

@@ -1,0 +1,231 @@
+#import "Context.h"
+#import <fcntl.h>
+#import <sys/stat.h>
+#import <unistd.h>
+
+static NSString *digits(NSNumber *n) {
+    if(!n)return @"—";
+    NSMutableString *s=[n.stringValue mutableCopy];
+    for(NSInteger i=(NSInteger)s.length-3;i>0;i-=3)[s insertString:@"," atIndex:i];
+    return s;
+}
+
+@interface ContextUsage ()
+@property(readwrite,copy) NSString *sourceFile;
+@property(readwrite) NSNumber *toolCalls;
+@property(readwrite) BOOL partialTools;
+@end
+
+@implementation ContextUsage
+- (instancetype)initWithUsed:(NSNumber *)used window:(NSNumber *)window {
+    if((self=[super init])){
+        _used=used;_window=window;
+        _usedText=digits(used);_windowText=digits(window);
+        _summary=[NSString stringWithFormat:@"%@ / %@ tokens",_usedText,_windowText];
+        if(used && window.integerValue>0)
+            _summary=[_summary stringByAppendingFormat:@" (%.0f%%)",100.*used.doubleValue/window.doubleValue];
+    }
+    return self;
+}
+@end
+
+static NSDictionary *object(id v) {return [v isKindOfClass:NSDictionary.class]?v:nil;}
+static NSString *string(id v) {return [v isKindOfClass:NSString.class]?v:@"";}
+static NSNumber *count(id v) {
+    if(![v isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)v)==CFBooleanGetTypeID())return nil;
+    double x=[v doubleValue];
+    return x>=0 && x<=INT_MAX && floor(x)==x ? @((NSInteger)x) : nil;
+}
+static NSNumber *capacity(id v) {
+    NSNumber *n=count(v);
+    return n.integerValue>0?n:nil;
+}
+
+// Claude Code's native 1M families and the older opt-in [1m] variants.
+// https://code.claude.com/docs/en/model-config#extended-context
+static NSNumber *claudeWindow(NSDictionary *row, NSDictionary *msg) {
+    NSNumber *size=capacity(row[@"contextWindowSize"])?:capacity(msg[@"context_window_size"]);
+    if(size)return size;
+    NSString *model=string(msg[@"model"]).lowercaseString;
+    NSString *requested=string(row[@"requestedModel"]).lowercaseString;
+    if([model containsString:@"[1m]"] || [requested containsString:@"[1m]"] ||
+       [model containsString:@"claude-fable-"] || [model containsString:@"claude-mythos-"] ||
+       [model containsString:@"claude-opus-4-7"] || [model containsString:@"claude-opus-4-8"] ||
+       [model containsString:@"claude-opus-5"] || [model containsString:@"claude-sonnet-5"] ||
+       [model containsString:@"claude-haiku-5-5"])return @1000000;
+    if([model containsString:@"claude-opus-4"] || [model containsString:@"claude-sonnet-4"] ||
+       [model containsString:@"claude-haiku-4"] || [model containsString:@"claude-3-"])return @200000;
+    return nil;
+}
+
+static BOOL startsTurn(NSDictionary *row) {
+    if([row[@"isMeta"] isEqual:@YES] || [row[@"isCompactSummary"] isEqual:@YES] ||
+        row[@"toolUseResult"] || row[@"sourceToolAssistantUUID"])return NO;
+    id content=object(row[@"message"])[@"content"];
+    if([content isKindOfClass:NSArray.class])for(id part in content)
+        if([object(part)[@"type"] isEqual:@"tool_result"])return NO;
+    return row[@"promptId"] || row[@"turnOrigin"] || [content isKindOfClass:NSString.class] ||
+        [content isKindOfClass:NSArray.class];
+}
+
+// Walk backwards. A compaction supersedes older usage, even if the agent
+// hasn't made another request yet. Only the window can carry across it.
+static ContextUsage *readTail(int fd,off_t length,BOOL codex,NSString *sid) {
+    const size_t step=32768;
+    size_t size=(size_t)MIN(length,8*1024*1024);
+    NSMutableData *data=[NSMutableData dataWithLength:size];
+    char *bytes=data.mutableBytes;
+    size_t end=size,pos=size;
+    BOOL compacted=NO;
+    NSNumber *after=nil;
+    ContextUsage *reading=nil;
+    NSMutableSet *calls=codex?nil:[NSMutableSet set];
+    BOOL foundPrompt=NO,truncated=NO;
+    while(pos && !(reading && foundPrompt)){
+        size_t chunk=MIN(pos,step);
+        pos-=chunk;
+        if(pread(fd,bytes+pos,chunk,length-size+pos)!=(ssize_t)chunk)return nil;
+        for(size_t i=pos+chunk;i>pos;){
+            i--;
+            BOOL first=(i==0 && length==(off_t)size);
+            if(bytes[i]!='\n' && !first)continue;
+            size_t start=i+(bytes[i]=='\n'),len=end-start;
+            end=i;
+            if(!len)continue;
+            char *line=bytes+start;
+            // Filter by record kind before decoding. Never scan inside a
+            // message for counts or treat quoted JSON as a usage event.
+            size_t prefix=MIN(len,1024);
+            if(codex){
+                if(!strnstr(line,"\"token_count\"",prefix) && !strnstr(line,"\"compacted\"",prefix)
+                   && !strnstr(line,"\"context_compacted\"",prefix))continue;
+            }else if(!strnstr(line,"\"assistant\"",prefix) && !strnstr(line,"\"compact_boundary\"",prefix)
+                     && (foundPrompt || !strnstr(line,"\"user\"",prefix)))continue;
+            if(len>1024*1024){
+                if(!codex && !foundPrompt && !strnstr(line,"\"tool_result\"",prefix)){
+                    truncated=YES;
+                    if(strnstr(line,"\"user\"",prefix))foundPrompt=YES;
+                }
+                continue;
+            }
+            @autoreleasepool {
+                NSData *record=[NSData dataWithBytesNoCopy:line length:len freeWhenDone:NO];
+                NSDictionary *row=object([NSJSONSerialization JSONObjectWithData:record options:0 error:nil]);
+                NSString *kind=string(row[@"type"]);
+                if(codex){
+                    NSDictionary *event=object(row[@"payload"]);
+                    if([kind isEqual:@"compacted"] ||
+                       ([kind isEqual:@"event_msg"] && [event[@"type"] isEqual:@"context_compacted"])){
+                        compacted=YES;
+                        continue;
+                    }
+                    if(![kind isEqual:@"event_msg"] || ![event[@"type"] isEqual:@"token_count"])continue;
+                    NSDictionary *info=object(event[@"info"]);
+                    // total_token_usage and threads.tokens_used count every call in the thread.
+                    NSNumber *used=count(object(info[@"last_token_usage"])[@"total_tokens"]);
+                    if(!used)continue;
+                    return [[ContextUsage alloc] initWithUsed:compacted?nil:used window:capacity(info[@"model_context_window"])];
+                }
+                if([row[@"isSidechain"] isEqual:@YES] || (row[@"sessionId"] && ![row[@"sessionId"] isEqual:sid]))continue;
+                // Stop counting at the last actual prompt. Tool results and
+                // compaction summaries are also encoded as user messages.
+                if([kind isEqual:@"user"] && startsTurn(row)){
+                    foundPrompt=YES;
+                    if(reading)break;
+                    continue;
+                }
+                if([kind isEqual:@"system"] && [row[@"subtype"] isEqual:@"compact_boundary"]){
+                    if(!compacted)after=count(object(row[@"compactMetadata"])[@"postTokens"]);
+                    compacted=YES;
+                    continue;
+                }
+                if(![kind isEqual:@"assistant"] || [row[@"isApiErrorMessage"] isEqual:@YES])continue;
+                NSDictionary *msg=object(row[@"message"]),*usage=object(msg[@"usage"]);
+                if([msg[@"model"] isEqual:@"<synthetic>"])continue;
+                if(!foundPrompt && [msg[@"content"] isKindOfClass:NSArray.class]){
+                    for(id part in msg[@"content"]){
+                        NSDictionary *block=object(part);
+                        if([block[@"type"] isEqual:@"tool_use"] && string(block[@"id"]).length)
+                            [calls addObject:block[@"id"]];
+                    }
+                }
+                if(reading)continue;
+                NSNumber *input=count(usage[@"input_tokens"]);
+                NSNumber *reads=count(usage[@"cache_read_input_tokens"]?:@0);
+                NSNumber *writes=count(usage[@"cache_creation_input_tokens"]?:@0);
+                if(!input || !reads || !writes)continue;
+                // Same three inputs as Claude Code's status line. Output is separate.
+                NSNumber *used=@(input.integerValue+reads.integerValue+writes.integerValue);
+                reading=[[ContextUsage alloc] initWithUsed:compacted?after:used window:claudeWindow(row,msg)];
+                if(foundPrompt)break;
+            }
+        }
+    }
+    if(!reading)reading=[[ContextUsage alloc] initWithUsed:after window:nil];
+    if(!codex){
+        reading.partialTools=truncated || (!foundPrompt && length>(off_t)size);
+        if(!reading.partialTools || calls.count)reading.toolCalls=@(calls.count);
+    }
+    return reading;
+}
+
+static ContextUsage *snapshot(NSString *file,NSString *sid,BOOL codex) {
+    int fd=open(file.fileSystemRepresentation,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if(fd<0)return nil;
+    struct stat st;
+    if(fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_uid!=getuid()){
+        close(fd);
+        return nil;
+    }
+    // Unchanged idle sessions need only a stat. Cache numbers, never JSONL data.
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{cache=[NSCache new];cache.countLimit=64;});
+    NSArray *key=@[sid,@(codex),@(st.st_dev),@(st.st_ino),@(st.st_size),@(st.st_mtimespec.tv_sec),@(st.st_mtimespec.tv_nsec)];
+    ContextUsage *result=[cache objectForKey:key];
+    if(!result){
+        result=readTail(fd,st.st_size,codex,sid);
+        result.sourceFile=file;
+        if(result)[cache setObject:result forKey:key];
+    }
+    close(fd);
+    return result;
+}
+
+ContextUsage *codexContext(NSString *home,NSString *sid,NSString *rollout) {
+    NSString *dir=[home stringByAppendingPathComponent:@".codex/sessions"];
+    if(![rollout.lastPathComponent hasSuffix:[sid stringByAppendingString:@".jsonl"]])return nil;
+    NSString *prefix=[dir.stringByResolvingSymlinksInPath stringByAppendingString:@"/"];
+    if(![rollout.stringByResolvingSymlinksInPath hasPrefix:prefix])return nil;
+    return snapshot(rollout,sid,YES);
+}
+
+ContextUsage *claudeContext(NSString *home,NSDictionary *registry) {
+    NSString *sid=string(registry[@"sessionId"]);
+    if(![[NSUUID alloc] initWithUUIDString:sid])return nil;
+    NSString *projects=[home stringByAppendingPathComponent:@".claude/projects"];
+    NSString *filename=[sid stringByAppendingPathExtension:@"jsonl"];
+    NSMutableString *slug=[string(registry[@"cwd"]) mutableCopy];
+    [slug replaceOccurrencesOfString:@"[^A-Za-z0-9]" withString:@"-" options:NSRegularExpressionSearch range:NSMakeRange(0,slug.length)];
+    NSString *dir=[projects stringByAppendingPathComponent:slug];
+    NSString *path=[dir stringByAppendingPathComponent:filename];
+    NSFileManager *fm=NSFileManager.defaultManager;
+    if(![fm fileExistsAtPath:path]){
+        // Resumed sessions can have moved to another project or a shortened slug.
+        for(NSString *name in [fm contentsOfDirectoryAtPath:projects error:nil]){
+            NSString *candidate=[[projects stringByAppendingPathComponent:name] stringByAppendingPathComponent:filename];
+            if([fm fileExistsAtPath:candidate]){path=candidate;break;}
+        }
+    }
+    NSString *prefix=[projects.stringByResolvingSymlinksInPath stringByAppendingString:@"/"];
+    if(![path.stringByResolvingSymlinksInPath hasPrefix:prefix])return nil;
+    ContextUsage *reading=snapshot(path,sid,NO);
+    NSNumber *override=capacity(registry[@"contextWindowSize"])?:capacity(registry[@"context_window_size"]);
+    if(override){
+        ContextUsage *adjusted=[[ContextUsage alloc] initWithUsed:reading.used window:override];
+        adjusted.sourceFile=reading.sourceFile;
+        adjusted.toolCalls=reading.toolCalls;adjusted.partialTools=reading.partialTools;
+        return adjusted;
+    }
+    return reading;
+}

@@ -1,0 +1,113 @@
+# Agent Display user guide
+
+[Build and setup](../README.md#get-started) · [Menu bar](#menu-bar) · [Session detection](#session-detection) · [Screenshots](#screenshots-and-recordings) · [Utilities](#local-utilities)
+
+## Menu bar
+
+Open **Agent Display.app** to run the local Claude and Codex dashboard on the LIAN LI 8.8″ USB panel. The Mac menu bar shows a terminal icon when no one needs input and a bell with a count while requests are pending. The app runs until you quit it or log out. It installs no login item.
+
+- **Open sessions** puts requests first, then lists the other sessions with status, context usage and tool calls.
+- **Estimated token costs** lists the estimated US dollar cost and request count for each open session. Claude totals also show the share from local subagent logs.
+- **Show tool calls** toggles the number of calls in each agent's current or last turn. Requests for input stay visible either way.
+- **Chime when input is needed** plays a single sound when a request appears or changes kind. It starts off. The app remembers your selection.
+- **Pause updates** freezes the last frame and releases the USB connection. Resume to refresh the display.
+- **Reduce motion** keeps the status checks and slows the display to about one frame per second.
+- **Reconnect screen** reopens the panel. The app also retries after unplugging the panel or waking the Mac.
+- **Quit Agent Display** releases the USB device and ends the app. The panel may retain the last visible image until it loses power.
+
+## Dashboard
+
+The app samples this Mac about once per second. Active animation targets 15 fps and slows when no one is working or waiting. Up to twelve sessions fit at once. Larger lists rotate every eight seconds.
+
+### When an agent needs you
+
+The yellow **Needs you** banner shows the provider, session name, terminal or thread ID, and what to do. Look for **Answer question**, **Approve or deny**, or a prompt to check the session. The highlighted card shows how long the request has been waiting. Answer in the original session. The banner clears when the request clears, and the normal turn timer returns. If several agents need you, the banner cycles through them every four seconds, including agents on other pages.
+
+- For Codex, the display checks [runtime status](https://learn.chatgpt.com/docs/app-server#track-thread-status-changes) for `waitingOnApproval` and `waitingOnUserInput` over the local Unix socket at `~/.codex/app-server-control/app-server-control.sock`. It requests only thread metadata with `includeTurns: false`. It never subscribes to a thread, sends an answer or approves work. If the socket is unavailable, the display uses any explicit waiting states in the local history and warns that live Codex alerts are offline.
+- For Claude, the display uses the local session status and the [waiting reason](https://code.claude.com/docs/en/agent-view#list-sessions-as-json) when available. It uses a generic prompt if the reason is unavailable.
+
+Alerts require a pending input signal. Ordinary idle time, long-running commands, and questions written in a completed chat reply do not trigger them. A request resolved between polls may never appear.
+
+### Reading the tool count
+
+**Tool calls** counts actions in the active turn. The last value stays visible when work stops. A new turn starts a fresh count. Codex counts tool events such as commands, edits, searches, and image views. Claude counts distinct tool-use IDs since the latest prompt, excluding tool results and child conversations. A trailing `+` marks a lower bound if a long turn extends beyond the scan. A dash means the count is unavailable.
+
+### Estimated token cost
+
+**API est.** shows what the tokens in the session's local history would cost at published standard API rates in USD. It includes earlier turns and survives compaction. This estimate is independent of your subscription, included credits, negotiated rates, priority or regional premiums, and account invoices. Tool services, searches and other non-token fees are excluded. A dash means there is no priced usage available. An amount ending in `+` includes only the part that could be priced.
+
+- **Codex** uses changes in cumulative token counters and the model in each turn. The reader separates ordinary input, cached input, cache writes and output. Reasoning counts once as part of output. It ignores duplicate snapshots and prices prompts over 272,000 tokens at the applicable long-context rates per request. Cache writes use the 30-minute price when retention is unspecified.
+- **Claude** uses each API response once, even if multiple assistant blocks or subagent files contain it. It includes both five-minute and one-hour cache writes, cache reads, ordinary input and output. The parent includes the local subagents in its session directory. Haiku 5.5 applies the higher rate above 100,000 input tokens per request.
+
+The rate table in [Costs.m](../Costs.m) ships with the app. When updating it, consult [OpenAI pricing](https://developers.openai.com/api/docs/pricing), [GPT-6.3 Astra long-context rates](https://developers.openai.com/api/docs/models/gpt-6.3-astra), and [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing). Rates can change. Missing or deleted history and unlogged requests can affect the estimate.
+
+The first read streams the available logs of open sessions, then checks for appended data every scan. The cost reader keeps file offsets, response identifiers and subtotals in memory. Closing a session removes its in-memory tally. Reopening a session rebuilds it from the remaining logs.
+
+### Reading the token display
+
+**Tokens** shows the latest **used / window** counts for each session. The continuous bar below the numbers is the fraction used. It turns yellow at 85% and red at 95%.
+
+The display checks for new data once per second. Counts change when an agent writes a new usage record and can drop after compaction. A dash means a reading is unavailable. These counts describe the current context, independent of cumulative billing and subscription limits.
+
+- **Codex** uses the latest `last_token_usage.total_tokens` and `model_context_window` from the active thread's rollout. The denominator is the usable size Codex reports for that thread. After a compaction boundary it waits for a fresh count.
+- **Claude Code** adds the last request's input, cache-read and cache-creation tokens, following the [Claude Code status line definition](https://code.claude.com/docs/en/statusline#context-window-fields). A newer compaction record takes precedence with its `postTokens` count. The window comes from explicit size metadata when available, otherwise the [recognized model's default or extended variant](https://code.claude.com/docs/en/model-config#extended-context). That model capacity can exceed the auto-compact threshold. Private gateway limits or overrides absent from the logs may differ.
+
+### Session detection
+
+When you quit or kill a terminal agent, its card, alerts, and cost entry clear on the next successful scan, usually within a second. Leaving a terminal idle keeps the session visible. The display never stops an agent or changes its history.
+
+**Claude** reads `~/.claude/sessions` and checks the registered process ID, owner and start time. It ignores exit records and processes that have already exited, even when their registry file remains. A terminal number or process ID distinguishes duplicate names. Shell mode has its own label.
+
+**Codex** can keep a thread locked in its shared server after the terminal closes. For terminal sessions the display matches the working directory and attachment times to a live Codex terminal, then tracks the process ID and launch time together. This keeps two terminals in the same project separate. It uses file timestamps under `~/.codex/tui-thread-reference-capabilities` when present. A resumed session can reappear when it attaches again. Background work may continue in the server after its terminal card disappears.
+
+Matching is inferred because Codex doesn't put a terminal process ID in the writer lock. Sessions reopened from another directory or several terminals started together can be ambiguous. For other clients, older schemas without terminal metadata, or an unavailable process list, the display falls back to held locks in `~/.codex/thread-writer-locks`. The scanner reads `~/.codex/state_5.sqlite` and `~/.codex/thread_history_1.sqlite` in read-only mode and skips archived threads.
+
+The short activity labels use recent event categories and may lag the underlying task. The clock shows the local time on this Mac. The timer shows how long the current state or turn has lasted.
+
+### Data and privacy
+
+Cloud-only agents, closed conversations, background helpers and unregistered processes are outside this view. The local schemas may change in a future release of either CLI. The display shows session labels, project folder names and identifiers. Keep those in mind when sharing a screenshot.
+
+For context and Claude tool counts, the reader looks backward through the tail of the open session's local JSONL file under `~/.codex/sessions` or `~/.claude/projects`. It reads 32 KiB at a time, up to 8 MiB, skips records over 1 MiB, and caches only the readings for unchanged files. The display uses metadata and usage totals. It does not show a running transcript or retain message text and commands. The app uses no internet service, installs no agent hooks, and leaves agent settings alone. It records basic health counters in a per-user temporary file for local checks.
+
+## Screenshots and recordings
+
+Run commands from the repository root. Choose a command according to the data you want to show.
+
+| Command | Source | Output |
+| --- | --- | --- |
+| `./docs/screenshots.sh` | Fictional sessions from [screenshots.m](screenshots.m) | Three 1920 × 480 PNGs in `docs/images/` |
+| `./docs/screenshots.sh --motion` | The same examples, including an approval request and a return to work | PNGs and a seven-second GIF, encoded with FFmpeg |
+| `./preview.sh` | Local session data without opening USB | Landscape `build/board.png` and panel-oriented `build/board.jpg` |
+| `./capture.sh my-frame` | The next frame acknowledged over USB by the running app | JPEG, rotated PNG and status JSON in `review/frames/` |
+
+The capture script needs ImageMagick's `magick` command and a fresh filename. The JPEG contains the exact bytes sent to the display. The PNG shows that frame in landscape orientation. Neither captures the panel's brightness or reflections.
+
+For a sequence of acknowledged frames, build the optional recorder and give it an unused output directory and a frame count.
+
+```sh
+mkdir -p build
+clang -fobjc-arc -framework Foundation Record.m -o build/record
+./build/record "build/recording-$(date +%Y%m%d-%H%M%S)" 60
+```
+
+The recorder saves numbered JPEGs and `times.json`. Use one capture or recording tool at a time because they share the same request slot. The app does not record continuously. Keep live captures out of Git.
+
+### Optional design review
+
+The original five-round review uses private captures. Its input data and generated HTML stay local. If you have `review/rounds.json`, `review/Agent-Display.mp4` and `review/frames/00.png` through `05.png`, run `python3 review/assemble.py` and open `review/Agent-Display-Review.html`. Choose **Compare** to drag between two frames. With Node.js installed, `node review/check.cjs` verifies the embedded media and controls.
+
+## Local utilities
+
+| Command | Purpose |
+| --- | --- |
+| `./build.sh` | Compile the app, sign it locally and verify the signature. |
+| `./restart.sh` | Relaunch the copy in this checkout. If a different copy is running, quit it from its menu first. |
+| `./test.sh` | Check cost estimates, tool counts, input alerts, context, compaction, normal exits, forced kills, layouts and native menus. The optional review check runs when its HTML and Node.js are available. |
+| `"./Agent Display.app/Contents/MacOS/AgentDisplay" --status` | Read the most recent status snapshot from the running app. |
+
+The status command reports the app version, process ID, timestamp, connection state and session counts. Check that `scans` increases as sessions refresh and `acknowledged` increases as the panel accepts frames. A growing `faults` count indicates repeated USB failures. The `warning` field reports unavailable data sources. A stale timestamp can mean the app is paused, asleep or no longer running.
+
+## USB protocol
+
+[Panel.c](../Panel.c) implements the LCD transport using the [Universal Screen LCD protocol reference by immortalbob](https://github.com/immortalbob/lian-li-universal-screen-protocol/blob/main/lianli-universal-screen-lcd.md) (CC BY 4.0) and [lian-li-linux](https://github.com/sgtaziz/lian-li-linux). It targets USB ID `1CBE:A088`. The app rotates the 1920 × 480 board into a 480 × 1920 JPEG buffer and leaves stored orientation, brightness, LED settings and firmware unchanged.

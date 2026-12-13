@@ -1,0 +1,14 @@
+build/
+*.app/
+.DS_Store
+# Session labels are for the local panel and review, never for source control.
+review/frames/
+review/*.mp4
+review/*.html
+review/*.json
+review/usb-sha256.txt
+# Local development artifacts.
+__pycache__/
+*.dSYM/
+*.o
+*.xcuserstate

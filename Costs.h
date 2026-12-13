@@ -1,0 +1,13 @@
+#import <Foundation/Foundation.h>
+
+@class Roster;
+@interface SessionCost : NSObject
+@property(readonly) double dollars, childDollars;
+@property(readonly) NSUInteger requests;
+@property(readonly) BOOL partial;
+@property(readonly) NSString *amount, *summary;
+- (instancetype)initWithDollars:(double)usd child:(double)child requests:(NSUInteger)n partial:(BOOL)partial;
+@end
+
+// Calculate estimates on the scanner queue, never on the panel draw loop.
+void updateTokenCosts(Roster *roster);
