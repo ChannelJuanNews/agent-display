@@ -4,18 +4,27 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Reliability: the Codex tool count rereads the whole turn every scan.** `item_type` comes after the large `item_json` column and isn't indexed, and the database is reopened each scan, so a 10,000-item turn costs about 6% of a core. Cache the count per thread and turn, count only rows past the last seen `rollout_ordinal`, and recount when the row count or maximum ordinal goes down.
-2. **Reliability: every frame is redrawn and re-encoded at 15 fps.** Drawing the board takes about 9% of a core and the JPEG encode about 8%. Skip the encode and USB send when the board image is unchanged, or slow down when only small animations change.
-3. **Readability: a narrow provider header drops its working count.** With two Codex cards and one working Claude card, the Claude header shows "Claude 1" with no "1 working". Shorten the label (for example "1 active") or give the count priority over spacing.
+1. **Reliability: every frame is redrawn and re-encoded at 15 fps.** Drawing the board takes about 9% of a core and the JPEG encode about 8%. Skip the encode and USB send when the board image is unchanged, or slow down when only small animations change.
+2. **Readability: a narrow provider header drops its working count.** With two Codex cards and one working Claude card, the Claude header shows "Claude 1" with no "1 working". Shorten the label (for example "1 active") or give the count priority over spacing.
+3. **Reliability: the first scan streams every open session's full cost history.** After a launch, the first `readRoster` reads hundreds of MB of logs on the scanner queue before the board shows costs. Consider reading the newest data first, or reporting costs as partial until the backfill finishes.
 4. **Readability: bar colors rarely warn before compaction.** The bar turns yellow at 85% and red at 95% of the window, but Claude Code auto-compacts at about 92% of its window. Consider thresholds based on the compaction point. This is a design decision, so ask first.
 5. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing (for example, before its first write), `claudeContext` lists every folder under `~/.claude/projects` on each scan. Cache the miss for a few seconds or until the directory changes.
-6. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
-7. **Features: daily cost summary.** Add a menu item showing today's estimated cost across open sessions. It's local and read-only, built from the existing cost tallies.
-8. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
-9. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-10. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+6. **Developer experience: `./test.sh` is slow on a busy Mac.** It took about 95 seconds under heavy load. Find the slowest groups and print per-group timings so regressions are visible.
+7. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
+8. **Features: daily cost summary.** Add a menu item showing today's estimated cost across open sessions. It's local and read-only, built from the existing cost tallies.
+9. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
+10. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
+11. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Count Codex tool calls incrementally
+
+Every scan re-counted the current Codex turn's tool calls with a query that read each item's `item_type`. That column sits after the large `item_json` column and has no index, and the database is reopened each scan, so SQLite read every row's JSON overflow pages from disk once a second. A turn with more than 10,000 items made that the largest cost in the scan. `readCodex` now keeps, per thread, the turn ID, row count, highest `rollout_ordinal` and tool count. Each scan runs an index-only query for the row count and highest ordinal, then reads only rows past the last seen ordinal. If the new rows don't account for all of the growth (a rewind, a row inserted out of order) or the turn changes, it recounts the turn. Item types are set when an item is inserted; none of the 20,199 local items had an empty type.
+
+- **Files:** `Agents.m`, `Tests.m`, `UPGRADES.md`
+- **Verified:** New checks in the Codex request test append tool rows, insert one below the highest ordinal, delete rows (a rewind), swap a row while keeping the count, and lower the highest ordinal. Each must match a full count. As a speed change, they passed before and after. A benchmark of 20 full scans against local data measured 276 to 487 ms per scan before and 20 to 36 ms after, with identical tool counts. `./test.sh` passes all 18 groups, `./build.sh` has no warnings, and `./preview.sh` renders. With the panel connected, the relaunched app reached `Live` with no faults, and a captured frame showed two approval requests correctly. Live CPU (28 to 34%) was measured with the Mac's load average near 200, so it isn't comparable with earlier readings.
+- **Also logged:** PR #3 (frame rotation) merged. PR #4 merged into its base branch instead of `main`, so PR #5 re-files the same commit against `main`.
 
 ### 2026-12-13 · Hold the window table through a brief empty spell
 
