@@ -40,13 +40,14 @@ static int copyFrame(NSString *dest){
 
 @interface AppDelegate : NSObject<NSApplicationDelegate,NSMenuDelegate>
 @property NSStatusItem *icon;
-@property NSMenuItem *displayInfo, *counts, *toggle, *motion, *toolsItem, *chimeItem, *attention;
+@property NSMenuItem *displayInfo, *counts, *toggle, *motion, *rateItem, *toolsItem, *chimeItem, *attention;
+@property NSUserDefaults *preferences;
 @property NSMenu *sessionMenu, *costMenu;
 @property Roster *listed;
 @property dispatch_queue_t worker, scanner;
 @property CodexMonitor *monitor;
 @property dispatch_source_t timer, shutdownSignal;
-@property(nonatomic) BOOL pauseUpdates,reduceMotion,sleeping,hideTools;
+@property(nonatomic) BOOL pauseUpdates,reduceMotion,lowerFrameRate,sleeping,hideTools;
 @end
 
 @implementation AppDelegate {
@@ -60,6 +61,23 @@ static int copyFrame(NSString *dest){
     item.target=self;
     [self.icon.menu addItem:item];
     return item;
+}
+-(void)setupControls:(NSUserDefaults *)preferences {
+    self.preferences=preferences;
+    self.toolsItem=[self add:@"Show tool calls" action:@selector(toggleTools:)];
+    self.toolsItem.state=NSControlStateValueOn;
+    self.chimeItem=[self add:@"Chime when input is needed" action:@selector(toggleChime:)];
+    self.chimeItem.state=[preferences boolForKey:@"inputChime"]?NSControlStateValueOn:NSControlStateValueOff;
+    self.toggle=[self add:@"Pause updates" action:@selector(togglePause:)];
+    self.motion=[self add:@"Reduce motion" action:@selector(toggleMotion:)];
+    self.rateItem=[self add:@"Lower frame rate" action:@selector(toggleFrameRate:)];
+    self.rateItem.toolTip=@"Use 10 fps for active animations to save CPU. Sessions still refresh about once a second.";
+    self.lowerFrameRate=[preferences boolForKey:@"lowerFrameRate"];
+    self.rateItem.state=self.lowerFrameRate?NSControlStateValueOn:NSControlStateValueOff;
+}
+-(NSUInteger)animationFPS { return self.lowerFrameRate?10:15; }
+-(void)scheduleFrames {
+    dispatch_source_set_timer(self.timer,DISPATCH_TIME_NOW,NSEC_PER_SEC/self.animationFPS,3*NSEC_PER_MSEC);
 }
 -(void)applicationDidFinishLaunching:(NSNotification *)note {
     self.icon=[NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
@@ -80,12 +98,7 @@ static int copyFrame(NSString *dest){
     self.costMenu.delegate=self;
     costs.submenu=self.costMenu;
     [self.icon.menu addItem:NSMenuItem.separatorItem];
-    self.toolsItem=[self add:@"Show tool calls" action:@selector(toggleTools:)];
-    self.toolsItem.state=NSControlStateValueOn;
-    self.chimeItem=[self add:@"Chime when input is needed" action:@selector(toggleChime:)];
-    self.chimeItem.state=[NSUserDefaults.standardUserDefaults boolForKey:@"inputChime"]?NSControlStateValueOn:NSControlStateValueOff;
-    self.toggle=[self add:@"Pause updates" action:@selector(togglePause:)];
-    self.motion=[self add:@"Reduce motion" action:@selector(toggleMotion:)];
+    [self setupControls:NSUserDefaults.standardUserDefaults];
     [self add:@"Reconnect screen" action:@selector(reconnect:)];
     [self.icon.menu addItem:NSMenuItem.separatorItem];
     [self add:@"Quit Agent Display" action:@selector(quit:)].keyEquivalent=@"q";
@@ -93,7 +106,7 @@ static int copyFrame(NSString *dest){
     self.scanner=dispatch_queue_create("com.juan.agent-display.scanner",DISPATCH_QUEUE_SERIAL);
     self.monitor=[[CodexMonitor alloc] initWithSocketPath:[NSHomeDirectory() stringByAppendingPathComponent:@".codex/app-server-control/app-server-control.sock"]];
     self.timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,self.worker);
-    dispatch_source_set_timer(self.timer,DISPATCH_TIME_NOW,NSEC_PER_SEC/15,3*NSEC_PER_MSEC);
+    [self scheduleFrames];
     __weak AppDelegate *weakSelf=self;
     dispatch_source_set_event_handler(self.timer,^{@autoreleasepool{[weakSelf refresh];}});
     dispatch_resume(self.timer);
@@ -166,7 +179,7 @@ static int copyFrame(NSString *dest){
 -(void)toggleChime:(id)sender {
     BOOL on=self.chimeItem.state==NSControlStateValueOff;
     self.chimeItem.state=on?NSControlStateValueOn:NSControlStateValueOff;
-    [NSUserDefaults.standardUserDefaults setBool:on forKey:@"inputChime"];
+    [self.preferences setBool:on forKey:@"inputChime"];
 }
 -(void)showRequests:(NSArray<Session *> *)pending fresh:(BOOL)fresh {
     NSUInteger n=pending.count;
@@ -190,6 +203,16 @@ static int copyFrame(NSString *dest){
     BOOL reduced=self.motion.state==NSControlStateValueOff;
     self.motion.state=reduced?NSControlStateValueOn:NSControlStateValueOff;
     dispatch_async(self.worker,^{self.reduceMotion=reduced;self->nextPaint=0;});
+}
+-(void)toggleFrameRate:(id)sender {
+    BOOL lower=self.rateItem.state==NSControlStateValueOff;
+    self.rateItem.state=lower?NSControlStateValueOn:NSControlStateValueOff;
+    [self.preferences setBool:lower forKey:@"lowerFrameRate"];
+    dispatch_async(self.worker,^{
+        self.lowerFrameRate=lower;
+        [self scheduleFrames];
+        self->reportTime=0;
+    });
 }
 -(void)reconnect:(id)sender{
     dispatch_async(self.worker,^{panelClose();self->nextAttempt=0;self->scanTime=0;});
@@ -217,7 +240,7 @@ static int copyFrame(NSString *dest){
     NSString *version=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     NSDictionary *data=@{@"pid":@(getpid()),@"version":version?:@"dev",@"time":@(wall),@"state":status,@"acknowledged":@(frames),
         @"scans":@(scans),@"toolCounts":@(!self.hideTools),@"reducedMotion":@(self.reduceMotion),@"faults":@(faults),@"codex":@(roster.codex.count),@"claude":@(roster.claude.count),
-        @"working":@([roster countFor:Working]),@"waiting":@([roster countFor:Waiting]),@"warning":roster.warning?:@""};
+        @"animationFPS":@(self.animationFPS),@"working":@([roster countFor:Working]),@"waiting":@([roster countFor:Waiting]),@"warning":roster.warning?:@""};
     [[NSJSONSerialization dataWithJSONObject:data options:0 error:nil] writeToFile:statusPath() atomically:YES];
 }
 -(void)scan {
@@ -259,6 +282,7 @@ static int copyFrame(NSString *dest){
         [self scan];
     }
     if(!roster || t<nextAttempt || t<nextPaint)return;
+    // Board animation and eight-second pages use 15 ticks per second at either render rate.
     NSUInteger tick=(NSUInteger)(t*15.0);
     if(self.reduceMotion)tick-=tick%120;
     CGImageRef view=drawBoard(roster,wall,tick);

@@ -4,7 +4,7 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Reliability: add a "Lower frame rate" menu toggle.** Approved on 2026-12-13: a menu option next to Reduce motion, off by default, that animates at 10 fps instead of 15. The app uses about 23% of a core while agents work, mostly JPEG encoding and drawing, and no two frames match while sessions work, so a lower rate is the only lever. Expect about a third less drawing and encoding. Remember the choice like the chime setting.
+1. **Investigate missing active Codex threads.** An active thread sharing a project with another thread was missing from the panel. The server held three thread locks while two terminal clients were running. Check how to distinguish a thread resumed in another client from a stale lock after a terminal closes. Keep the terminal exit tests passing.
 2. **Features: today's cost on the board.** The menu shows today's estimated cost across open sessions. A small header figure could show it on the panel too, if there's room next to the clock. That's a layout change, so ask first.
 3. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
 4. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
@@ -14,6 +14,21 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 8. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Add a lower frame rate option
+
+Choose **Lower frame rate** beside **Reduce motion** to run active animations at 10 fps. The default is 15 fps. The app saves the choice and reschedules the existing timer on the render queue. Animation timing, eight-second page rotation and session checks keep their original pace. The status command reports the selected target in `animationFPS`.
+
+The changes are in `Main.m`, `MenuTests.m`, `README.md`, `docs/guide.md` and `UPGRADES.md`. After PR #9 merged, local `main` advanced to the merge and the merged branch was deleted locally and on GitHub.
+
+All 21 local checks in `./test.sh` passed, including preference restoration, pause, reduced motion and the offline review. The build and preview passed. The reference PNGs stayed byte-identical. A timer probe measured 14.96, 9.99 and 14.97 fps while toggling the option on and off.
+
+With three cards on the panel, two short samples gave the following results. Both runs had zero USB faults. CPU use varies with the workload. The app returned to its default setting after the test.
+
+| Setting | Sample | USB frames per second | Scans per second | CPU use as a share of one core |
+| --- | ---: | ---: | ---: | ---: |
+| Lower frame rate | 8.20 s | 10.00 | 0.98 | 20.7% |
+| Default | 8.07 s | 14.99 | 0.99 | 32.0% |
 
 ### 2026-12-13 · Warn before Claude compacts
 
