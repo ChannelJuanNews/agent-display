@@ -450,16 +450,26 @@ static void headerGroup(NSArray<Session *> *agents,BOOL codex,int left,int right
     int accent=codex?0x66DEFF:peach;
     int width=right-left;
     int countX=left+(codex?242:260);
-    mark(codex,left+28,40,accent);
-    text(codex?@"Codex":@"Claude",left+88,55,46,157,white,B,0);
     NSString *num=[NSString stringWithFormat:@"%lu",agents.count];
-    text(num,countX,54,39,66,accent,CODE,0);
-    int start=countX+ceil(measured(num,39,CODE))+40;
-    if(width<424||!agents.count)return;
+    int numWidth=ceil(measured(num,39,CODE));
     NSUInteger counters[7]={0};
     for(Session *s in agents)counters[s.phase]++;
     const Phase order[]={Waiting,Failed,Working,Shell,Idle,Paused,Open};
     NSArray *verbs=@[@"open",@"idle",@"shell",@"working",@"waiting",@"failed",@"paused"];
+    int firstLen=0;
+    for(int i=0;i<7 && !firstLen;i++)if(counters[order[i]])
+        firstLen=(int)ceil(measured([NSString stringWithFormat:@"%lu %@",counters[order[i]],verbs[order[i]]],30,M));
+    // A narrow group drops the provider name, keeping its mark and color,
+    // when that is what it takes to show what its sessions are doing.
+    // Same test as the loop below: a label may shrink to 84% of its width.
+    BOOL (^fits)(int)=^BOOL(int x){return firstLen && right-x-17>=firstLen*.84;};
+    BOOL compact=width<424 && !fits(countX+numWidth+40) && fits(left+88+numWidth+40);
+    if(compact)countX=left+88;
+    mark(codex,left+28,40,accent);
+    if(!compact)text(codex?@"Codex":@"Claude",left+88,55,46,157,white,B,0);
+    text(num,countX,54,39,66,accent,CODE,0);
+    int start=countX+numWidth+40;
+    if((width<424 && !fits(start))||!agents.count)return;
     int x=start;
     for(int i=0;i<7;i++){
         Phase phase=order[i];
