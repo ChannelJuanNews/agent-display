@@ -33,6 +33,8 @@ Codex and Claude cards show a project name, a short thread or terminal ID, the c
 
 **Tool calls** counts actions in the current or most recent turn. **API est.** estimates the session's token cost in USD using the rates in [Costs.m](Costs.m). Your actual bill can differ.
 
+Claude cards can recover the latest token count even after a large tool result. If a long turn prevents a full tool count, a `+` after the number of calls marks the minimum observed.
+
 **Closing a terminal clears its card** on the next successful scan, typically within a second. Idle terminals stay visible. If you resume a Codex thread from another client such as your phone, its card can return when a new turn starts on this Mac. See [session detection](docs/guide.md#session-detection) for details and limits.
 
 ### Antigravity Desktop

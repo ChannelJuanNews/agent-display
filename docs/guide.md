@@ -35,7 +35,7 @@ Alerts require a pending input signal. Ordinary idle time, long-running commands
 
 ### Reading the tool count
 
-**Tool calls** counts actions in the active turn. The last value stays visible when work stops. A new turn starts a fresh count. Codex counts tool events such as commands, edits, searches, and image views. Claude counts distinct tool-use IDs since the latest prompt, excluding tool results and child conversations. A trailing `+` marks a lower bound if a long turn extends beyond the scan. A dash means the count is unavailable.
+**Tool calls** counts actions in the active turn. The last value stays visible when work stops. A new turn starts a fresh count. Codex counts tool events such as commands, edits, searches, and image views. Claude counts distinct tool-use IDs since the latest prompt, excluding tool results and child conversations. A trailing `+` marks a lower bound when the turn extends beyond the last 8 MiB or a very large list of content blocks could not be counted in full. A dash means the count is unavailable.
 
 ### Estimated token cost
 
@@ -64,6 +64,8 @@ The display checks for new data once per second. Counts change when an agent wri
 - **Claude Code** adds the last request's input, cache-read and cache-creation tokens, following the [Claude Code status line definition](https://code.claude.com/docs/en/statusline#context-window-fields). A newer compaction record takes precedence with its `postTokens` count. An explicit size or `[1m]` request takes priority. Otherwise the display checks the working window for that model in `~/.claude.json` before using the [model default](https://code.claude.com/docs/en/model-config#extended-context). For example, a model with a 1M capacity may have a 400,000-token working window.
 
 If Claude temporarily empties its window table, Agent Display keeps the last known limits for up to one hour, including across restarts. The hour starts at the modification time of the first empty configuration the app sees. Later empty rewrites and restarts do not extend it. Fresh values take effect on the next scan. Deleting the configuration clears the saved limits. If the app has never seen a valid table or the cache is unavailable at launch, it uses the usual model defaults until the table returns.
+
+**Long Claude sessions.** A large tool result can push the most recent token reading far back in the log. The display searches farther back for that reading when necessary. A newer compaction still takes priority. If Claude reports no post-compaction count, the display waits for the next reading before showing usage again. The context count can be available even when the tool count is partial.
 
 ### Session detection
 
@@ -99,7 +101,9 @@ The owner-only file `~/Library/Caches/com.juan.agent-display/token-costs-v1.cach
 
 Cloud-only agents, closed conversations, background helpers and unregistered processes are outside this view. The local schemas may change in a future release of either CLI. The display shows session labels, project folder names and identifiers. Keep those in mind when sharing a screenshot.
 
-For context and Claude tool counts, the reader looks backward through the tail of the open session's local JSONL file under `~/.codex/sessions` or `~/.claude/projects`. It reads 32 KiB at a time, up to 8 MiB, skips records over 1 MiB, and caches only the readings for unchanged files. The display uses metadata and usage totals. It does not show a running transcript or retain message text and commands. The app uses no internet service, installs no agent hooks, and leaves agent settings alone. It records basic health counters in a per-user temporary file for local checks.
+The context reader walks the local JSONL files under `~/.codex/sessions` or `~/.claude/projects` backward in 32 KiB blocks. Codex context and Claude tool counts use the last 8 MiB. For Claude context, the search can continue to the start of the file. For records over 1 MiB it strips large payloads before decoding the remaining metadata. A malformed record or one that still exceeds 1 MiB after reduction can be skipped.
+
+After a deep search, the reader can reuse the result in memory for small appends. It checks the file identity, samples at the beginning and previous end, and the newline boundary so an unfinished record can still be completed. The display does not retain message text or commands. It uses no internet service, installs no agent hooks, and leaves agent settings alone. It records basic health counters in a per-user temporary file for local checks.
 
 ## Screenshots and recordings
 

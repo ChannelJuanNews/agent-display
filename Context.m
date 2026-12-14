@@ -18,6 +18,9 @@ static NSString *digits(NSNumber *n) {
 // Claude only: the model behind the reading, and whether its log named a size.
 @property(copy) NSString *model, *requestedModel;
 @property BOOL explicitWindow;
+@property off_t sourceLength;
+@property struct timespec modified;
+@property NSData *distantFingerprint;
 @end
 
 @implementation ContextUsage
@@ -81,48 +84,123 @@ static BOOL startsTurn(NSDictionary *row) {
         [content isKindOfClass:NSArray.class];
 }
 
-// Walk backwards. A compaction supersedes older usage, even if the agent
-// hasn't made another request yet. Only the window can carry across it.
-static ContextUsage *readTail(int fd,off_t length,BOOL codex,NSString *sid) {
-    const size_t step=32768;
-    size_t size=(size_t)MIN(length,8*1024*1024);
-    NSMutableData *data=[NSMutableData dataWithLength:size];
-    char *bytes=data.mutableBytes;
-    size_t end=size,pos=size;
+enum { blockSize=32768, recordLimit=1024*1024, tailLimit=8*1024*1024 };
+
+// A single Claude event can contain megabytes of tool output or image data.
+// Keep the envelope, usage and content block IDs. Values inside tool inputs
+// are deeper than those fields. Only the normal JSON decoder interprets them.
+static NSData *smallClaudeRecord(int fd,off_t start,off_t length,BOOL *omittedArray) {
+    NSMutableData *data=[NSMutableData dataWithLength:recordLimit];
+    uint8_t *out=data.mutableBytes,block[blockSize];
+    size_t used=0,body=0,depth=0,skip=0,arrayDepth=0,arrayStart=0;
+    BOOL quoted=NO,escaped=NO,elide=NO;
+    for(off_t offset=0;offset<length;){
+        size_t n=MIN(length-offset,blockSize);
+        if(pread(fd,block,n,start+offset)!=(ssize_t)n)return nil;
+        offset+=n;
+        for(size_t i=0;i<n;i++){
+            if(elide){
+                // Find the next possible string terminator, including when a
+                // run of backslashes crosses a block boundary.
+                const uint8_t *quote=memchr(block+i,'"',n-i);
+                size_t end=quote?(size_t)(quote-block):n,run=end;
+                while(run>i && block[run-1]=='\\')run--;
+                escaped=((end-run)&1) ^ (run==i && escaped);
+                if(!quote)break;
+                i=end;
+            }
+            uint8_t c=block[i];
+            if(quoted){
+                if(!escaped && c=='"'){
+                    quoted=NO;elide=NO;
+                }else{
+                    escaped=!escaped && c=='\\';
+                    if(elide || skip)continue;
+                    if(used-body>=4096){used=body;elide=YES;continue;}
+                }
+            }else if(c=='"'){
+                body=used+1;quoted=YES;
+            }else if(c=='{' || c=='['){
+                depth++;
+                if(!skip && depth>4){
+                    if(used==recordLimit)return nil;
+                    out[used++]=c;skip=depth;
+                }else if(!skip && c=='[' && !arrayDepth){
+                    arrayDepth=depth;arrayStart=used+1;
+                }
+            }else if(c=='}' || c==']'){
+                if(!depth)return nil;
+                if(depth==skip)skip=0;
+                if(depth==arrayDepth)arrayDepth=0;
+                depth--;
+            }
+            if(skip)continue;
+            if(used==recordLimit)return nil;
+            out[used++]=c;
+            // A huge list of small blocks can fit neither the string shortcut
+            // nor the metadata budget. Retain [] and flag uncertain tool counts.
+            if(arrayDepth && !quoted && used-arrayStart>recordLimit/4){
+                used=arrayStart;skip=arrayDepth;*omittedArray=YES;
+            }
+        }
+    }
+    if(quoted || depth)return nil;
+    data.length=used;
+    return data;
+}
+
+// Walk backwards in fixed blocks. Keep the normal tail budget for tool calls
+// and Codex, but continue to an older Claude event if usage is still missing.
+static ContextUsage *readTail(int fd,off_t length,BOOL codex,NSString *sid,ContextUsage *prior) {
+    char bytes[blockSize];
+    off_t tailStart=MAX(0,length-tailLimit),end=length,pos=length;
     BOOL compacted=NO;
     NSNumber *after=nil;
     ContextUsage *reading=nil;
     NSMutableSet *calls=codex?nil:[NSMutableSet set];
     BOOL foundPrompt=NO,truncated=NO;
     while(pos && !(reading && foundPrompt)){
-        size_t chunk=MIN(pos,step);
+        off_t lower=(codex || reading || prior)?tailStart:0;
+        if(pos<=lower)break;
+        size_t chunk=MIN(pos-lower,blockSize);
         pos-=chunk;
-        if(pread(fd,bytes+pos,chunk,length-size+pos)!=(ssize_t)chunk)return nil;
-        for(size_t i=pos+chunk;i>pos;){
+        if(pread(fd,bytes,chunk,pos)!=(ssize_t)chunk)return nil;
+        // Most blocks inside a large tool result have no record boundaries.
+        if(pos && !memchr(bytes,'\n',chunk))continue;
+        for(size_t i=chunk;i>0;){
             i--;
-            BOOL first=(i==0 && length==(off_t)size);
-            if(bytes[i]!='\n' && !first)continue;
-            size_t start=i+(bytes[i]=='\n'),len=end-start;
-            end=i;
+            if(bytes[i]!='\n' && (pos || i))continue;
+            off_t start=pos+i+(bytes[i]=='\n'),len=end-start;
+            end=pos+i;
             if(!len)continue;
-            char *line=bytes+start;
-            // Filter by record kind before decoding. Never scan inside a
-            // message for counts or treat quoted JSON as a usage event.
-            size_t prefix=MIN(len,1024);
-            if(codex){
-                if(!strnstr(line,"\"token_count\"",prefix) && !strnstr(line,"\"compacted\"",prefix)
-                   && !strnstr(line,"\"context_compacted\"",prefix))continue;
-            }else if(!strnstr(line,"\"assistant\"",prefix) && !strnstr(line,"\"compact_boundary\"",prefix)
-                     && (foundPrompt || !strnstr(line,"\"user\"",prefix)))continue;
-            if(len>1024*1024){
-                if(!codex && !foundPrompt && !strnstr(line,"\"tool_result\"",prefix)){
-                    truncated=YES;
-                    if(strnstr(line,"\"user\"",prefix))foundPrompt=YES;
-                }
-                continue;
+            if(start<tailStart){
+                if(codex || reading)break;
+                if(!foundPrompt){truncated=YES;foundPrompt=YES;}
             }
             @autoreleasepool {
-                NSData *record=[NSData dataWithBytesNoCopy:line length:len freeWhenDone:NO];
+                NSData *record=nil;
+                BOOL omittedArray=NO;
+                if(len>recordLimit){
+                    if(codex)continue;
+                    record=smallClaudeRecord(fd,start,len,&omittedArray);
+                    if(!record){if(!foundPrompt)truncated=YES;continue;}
+                }else if(start+len>pos+(off_t)chunk){
+                    // Only a record crossing a block boundary needs its own buffer.
+                    NSMutableData *joined=[NSMutableData dataWithLength:len];
+                    if(pread(fd,joined.mutableBytes,len,start)!=len)return nil;
+                    record=joined;
+                }
+                // Leave the common, single-block case in place until a record
+                // matches the filter. A quoted field alone never supplies usage.
+                const char *line=record?record.bytes:bytes+(start-pos);
+                size_t available=record?record.length:(size_t)len;
+                size_t prefix=codex?MIN(available,1024):available;
+                if(codex){
+                    if(!strnstr(line,"\"token_count\"",prefix) && !strnstr(line,"\"compacted\"",prefix)
+                       && !strnstr(line,"\"context_compacted\"",prefix))continue;
+                }else if(!strnstr(line,"\"assistant\"",prefix) && !strnstr(line,"\"compact_boundary\"",prefix)
+                         && (foundPrompt || !strnstr(line,"\"user\"",prefix)))continue;
+                if(!record)record=[NSData dataWithBytesNoCopy:(void *)line length:available freeWhenDone:NO];
                 NSDictionary *row=object([NSJSONSerialization JSONObjectWithData:record options:0 error:nil]);
                 NSString *kind=string(row[@"type"]);
                 if(codex){
@@ -140,6 +218,7 @@ static ContextUsage *readTail(int fd,off_t length,BOOL codex,NSString *sid) {
                     return [[ContextUsage alloc] initWithUsed:compacted?nil:used window:capacity(info[@"model_context_window"])];
                 }
                 if([row[@"isSidechain"] isEqual:@YES] || (row[@"sessionId"] && ![row[@"sessionId"] isEqual:sid]))continue;
+                if(omittedArray && !foundPrompt)truncated=YES;
                 // Stop counting at the last actual prompt. Tool results and
                 // compaction summaries are also encoded as user messages.
                 if([kind isEqual:@"user"] && startsTurn(row)){
@@ -177,12 +256,31 @@ static ContextUsage *readTail(int fd,off_t length,BOOL codex,NSString *sid) {
             }
         }
     }
-    if(!reading)reading=[[ContextUsage alloc] initWithUsed:after window:nil];
+    if(!reading){
+        // A newer compaction supersedes the previous count, including when
+        // postTokens is absent. Only the previous window can carry across it.
+        reading=[[ContextUsage alloc] initWithUsed:compacted?after:prior.used window:prior.window];
+        reading.model=prior.model;
+        reading.requestedModel=prior.requestedModel;
+        reading.explicitWindow=prior.explicitWindow;
+    }
     if(!codex){
-        reading.partialTools=truncated || (!foundPrompt && length>(off_t)size);
+        if(tailStart && (pos<tailStart || (prior && pos==tailStart)))
+            reading.distantFingerprint=logFingerprint(fd,length);
+        reading.partialTools=truncated || (!foundPrompt && tailStart>0);
         if(!reading.partialTools || calls.count)reading.toolCalls=@(calls.count);
     }
     return reading;
+}
+
+// Reuse distant metadata only if the entire append fits in the tool scan.
+// Joining an unfinished line can complete a record that started much earlier.
+static BOOL canResume(int fd,off_t length,ContextUsage *prior) {
+    off_t end=prior.sourceLength;
+    if(!prior.distantFingerprint || end<=0 || length<=end || length-end>=tailLimit)return NO;
+    char boundary[2];
+    return pread(fd,boundary,2,end-1)==2 && (boundary[0]=='\n' || boundary[1]=='\n') &&
+           [prior.distantFingerprint isEqual:logFingerprint(fd,end)];
 }
 
 static ContextUsage *snapshot(NSString *file,NSString *sid,BOOL codex) {
@@ -199,11 +297,15 @@ static ContextUsage *snapshot(NSString *file,NSString *sid,BOOL codex) {
     dispatch_once(&once,^{cache=[NSCache new];cache.countLimit=64;});
     // A rename can preserve every stat field. The cost reader needs the current
     // source path even when the usage numbers themselves have not changed.
-    NSArray *key=@[file,sid,@(codex),@(st.st_dev),@(st.st_ino),@(st.st_size),@(st.st_mtimespec.tv_sec),@(st.st_mtimespec.tv_nsec)];
+    NSArray *key=@[file,sid,@(codex),@(st.st_dev),@(st.st_ino)];
     ContextUsage *result=[cache objectForKey:key];
-    if(!result){
-        result=readTail(fd,st.st_size,codex,sid);
+    if(!result || result.sourceLength!=st.st_size || result.modified.tv_sec!=st.st_mtimespec.tv_sec ||
+       result.modified.tv_nsec!=st.st_mtimespec.tv_nsec){
+        ContextUsage *prior=!codex && canResume(fd,st.st_size,result)?result:nil;
+        result=readTail(fd,st.st_size,codex,sid,prior);
         result.sourceFile=file;
+        result.sourceLength=st.st_size;
+        result.modified=st.st_mtimespec;
         if(result)[cache setObject:result forKey:key];
     }
     close(fd);

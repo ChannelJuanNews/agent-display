@@ -1,6 +1,5 @@
 #import "Agents.h"
 #import "CacheIO.h"
-#import <CommonCrypto/CommonDigest.h>
 #import <fcntl.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -83,11 +82,6 @@ static const Rate prices[]={
 
 static NSDictionary *dict(id v){return [v isKindOfClass:NSDictionary.class]?v:nil;}
 static NSString *str(id v){return [v isKindOfClass:NSString.class]?v:nil;}
-static NSData *digest(const void *bytes,NSUInteger length){
-    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(bytes,(CC_LONG)length,hash);
-    return [NSData dataWithBytes:hash length:sizeof hash];
-}
 static NSString *opaqueKey(NSString *text){
     NSData *data=[text dataUsingEncoding:NSUTF8StringEncoding];
     return [digest(data.bytes,data.length) base64EncodedStringWithOptions:0];
@@ -151,16 +145,6 @@ static long long today(void){
     struct tm local;
     localtime_r(&now,&local);
     return (long long)floor((double)(now+local.tm_gmtoff)/86400);
-}
-
-// A short fingerprint checks the old boundary on append, including partial
-// records. Never store samples of log text in the checkpoint.
-static NSData *logFingerprint(int fd,off_t size){
-    uint8_t bytes[8192];
-    size_t first=MIN(size,4096),last=MIN(size-(off_t)first,4096);
-    if(pread(fd,bytes,first,0)!=(ssize_t)first ||
-       pread(fd,bytes+first,last,size-last)!=(ssize_t)last)return nil;
-    return digest(bytes,first+last);
 }
 
 @interface LogCursor : NSObject
