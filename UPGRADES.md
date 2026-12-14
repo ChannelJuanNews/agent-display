@@ -4,12 +4,23 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
-2. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
-3. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-4. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+1. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
+2. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
+3. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Follow moved Claude session logs
+
+A resumed Claude session could trigger a search through every project folder once per second. Renaming its log could also leave the cost reader using the old location because the file identity, size and modification time survived the move.
+
+The display now checks the expected path first, then a remembered folder for this project root and session ID. It verifies each candidate before use and searches again if the file disappears. A separate in-memory directory listing is refreshed when the projects directory changes. Missing files are checked again on the next scan. Including the current path in the reading cache keeps context, tool counts and cost history together through a rename.
+
+The regression test failed on the merged build. It now checks repeated moves, a renamed project with subagent costs, new logs in existing and new folders, replacement, preferred paths and links outside the projects tree. The core suite passed AddressSanitizer and UndefinedBehaviorSanitizer. The isolated app build verified successfully and the reference PNGs stayed byte-identical.
+
+In five local trials of 100 lookups with a synthetic log in the last of 48 folders, the median time per lookup fell from 0.418 ms to 0.067 ms. Directory listings fell from 100 to one and path checks from 4,900 to 247. The expected-path case stayed near 0.05 ms. These measurements cover log lookup only.
+
+Changes are in `Context.m`, `Tests.m`, `docs/guide.md` and `UPGRADES.md`. Local `main` advanced to the PR #14 merge and the merged branch was removed locally and on GitHub.
 
 ### 2026-12-13 · Build a branch without replacing the installed app
 

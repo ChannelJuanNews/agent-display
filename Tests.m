@@ -267,6 +267,88 @@ static NSDictionary *message(NSString *model,NSString *mid,NSNumber *input,NSNum
         @"cache_creation_input_tokens":@10000,@"cache_creation":@{@"ephemeral_1h_input_tokens":@7000,
         @"ephemeral_5m_input_tokens":@3000}}}};
 }
+static void testMovedClaudeLog(NSString *root) {
+    NSString *home=[root stringByAppendingPathComponent:@"moved"];
+    NSString *projects=[home stringByAppendingPathComponent:@".claude/projects"];
+    NSString *sid=NSUUID.UUID.UUIDString;
+    NSString *filename=[sid stringByAppendingPathExtension:@"jsonl"];
+    NSDictionary *registry=@{@"sessionId":sid,@"cwd":@"/tmp/atlas_ios"};
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *(^logIn)(NSString *)=^NSString *(NSString *name){
+        NSString *dir=[projects stringByAppendingPathComponent:name];
+        REQUIRE([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]);
+        return [dir stringByAppendingPathComponent:filename];
+    };
+    NSString *expected=logIn(@"-tmp-atlas-ios"),*first=logIn(@"-short-a"),*second=logIn(@"-short-b");
+    Roster *r=[Roster new];
+    Session *(^scan)(void)=^Session *{
+        Session *s=[Session new];s.key=sid;s.context=claudeContext(home,registry);
+        r.claude=@[s];updateTokenCosts(r);return s;
+    };
+    REQUIRE(!scan().context);
+    save(expected,message(@"claude-fable-5-2",@"a",@1000,@1000));
+    Session *start=scan();
+    REQUIRE([start.context.sourceFile isEqual:expected] && [start.cost.amount isEqual:@"$0.20"]);
+    // A rename preserves the inode, size and timestamps used by the reading cache.
+    REQUIRE([fm moveItemAtPath:expected toPath:first error:nil]);
+    Session *moved=scan();
+    REQUIRE([moved.context.sourceFile isEqual:first] && [moved.cost.amount isEqual:@"$0.20"]);
+    // With search permission alone, a known log can be opened but its parent
+    // project list cannot be enumerated.
+    REQUIRE(!chmod(projects.fileSystemRepresentation,0100));
+    NSMutableDictionary *next=[message(@"claude-fable-5-2",@"b",@2000,@1000) mutableCopy];
+    NSMutableDictionary *msg=[next[@"message"] mutableCopy];
+    msg[@"content"]=@[@{@"type":@"tool_use",@"id":@"unique"}];next[@"message"]=msg;
+    append(first,next);
+    Session *warm=scan();
+    REQUIRE(!chmod(projects.fileSystemRepresentation,0700));
+    REQUIRE([warm.context.sourceFile isEqual:first] && warm.context.used.integerValue==62000);
+    REQUIRE(warm.context.toolCalls.integerValue==1 && warm.cost.requests==2 && [warm.cost.amount isEqual:@"$0.41"]);
+    REQUIRE([fm moveItemAtPath:first toPath:second error:nil]);
+    Session *again=scan();
+    REQUIRE([again.context.sourceFile isEqual:second] && [again.cost.amount isEqual:@"$0.41"]);
+    save(expected,message(@"claude-fable-5-2",@"c",@3000,@1000));
+    Session *back=scan();
+    REQUIRE([back.context.sourceFile isEqual:expected] && back.context.used.integerValue==63000);
+    REQUIRE(back.cost.requests==1 && [back.cost.amount isEqual:@"$0.22"]);
+    REQUIRE([fm removeItemAtPath:expected error:nil]);
+    REQUIRE([scan().context.sourceFile isEqual:second]);
+    REQUIRE([fm removeItemAtPath:second error:nil]);
+    REQUIRE(!scan().context);
+    // A new log in an existing folder must be discovered on the next scan.
+    save(first,message(@"claude-fable-5-2",@"d",@4000,@1000));
+    REQUIRE([scan().context.sourceFile isEqual:first]);
+    save(first,message(@"claude-fable-5-2",@"e",@5000,@1000));
+    REQUIRE(scan().context.used.integerValue==65000);
+
+    // A moved project may carry its subagent folder with it. A directory
+    // rename should invalidate the old hint and the cached project listing.
+    NSString *children=[first.stringByDeletingPathExtension stringByAppendingPathComponent:@"subagents"];
+    REQUIRE([fm createDirectoryAtPath:children withIntermediateDirectories:YES attributes:nil error:nil]);
+    save([children stringByAppendingPathComponent:@"agent-test.jsonl"],message(@"claude-opus-5-5",@"f",@1000,@1000));
+    Session *team=scan();
+    REQUIRE(team.cost.requests==2 && fabs(team.cost.childDollars-.105)<1e-9);
+    NSString *relocated=[projects stringByAppendingPathComponent:@"-renamed"];
+    REQUIRE([fm moveItemAtPath:first.stringByDeletingLastPathComponent toPath:relocated error:nil]);
+    Session *newTeam=scan();
+    REQUIRE([newTeam.context.sourceFile isEqual:[relocated stringByAppendingPathComponent:filename]]);
+    REQUIRE(newTeam.cost.requests==2 && fabs(newTeam.cost.dollars-team.cost.dollars)<1e-9);
+
+    // Changing a remembered folder into an external link must not expose a
+    // log outside the projects tree, or mask a different valid copy.
+    NSString *outside=[home stringByAppendingPathComponent:@"unrelated"];
+    REQUIRE([fm moveItemAtPath:relocated toPath:outside error:nil]);
+    REQUIRE([fm createSymbolicLinkAtPath:relocated withDestinationPath:outside error:nil]);
+    REQUIRE(!scan().context);
+    REQUIRE([fm createSymbolicLinkAtPath:expected withDestinationPath:[outside stringByAppendingPathComponent:filename] error:nil]);
+    REQUIRE(!scan().context);
+    NSString *late=logIn(@"-new-workspace");
+    save(late,message(@"claude-fable-5-2",@"g",@6000,@1000));
+    Session *fresh=scan();
+    REQUIRE([fresh.context.sourceFile isEqual:late] && fresh.context.used.integerValue==66000);
+    REQUIRE(fresh.cost.requests==1 && fresh.cost.childDollars==0);
+    puts("PASS  Claude log lookup • renames, replacement, costs, tools, preference, late arrivals and link checks");
+}
 static void testCosts(NSString *root){
     NSString *sid=NSUUID.UUID.UUIDString;
     Roster *r=[Roster new];
@@ -989,6 +1071,7 @@ int main(int argc,const char **argv) {
         NSString *root=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         testContext(root);
         testWindowRestart(root);
+        testMovedClaudeLog(root);
         testCosts(root);
         testSessions(root);
         testTerminalExits(root);
