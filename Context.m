@@ -12,7 +12,7 @@ static NSString *digits(NSNumber *n) {
 }
 
 @interface ContextUsage ()
-@property(readwrite,copy) NSString *sourceFile;
+@property(readwrite,copy) NSString *sourceFile, *activity;
 @property(readwrite) NSNumber *toolCalls;
 @property(readwrite) BOOL partialTools;
 // Claude only: the model behind the reading, and whether its log named a size.
@@ -283,7 +283,113 @@ static BOOL canResume(int fd,off_t length,ContextUsage *prior) {
            [prior.distantFingerprint isEqual:logFingerprint(fd,end)];
 }
 
-static ContextUsage *snapshot(NSString *file,NSString *sid,BOOL codex) {
+static NSNumber *antigravityWindow(NSString *model) {
+    NSString *m=model.lowercaseString;
+    if(!m.length)return nil;
+    if([m hasPrefix:@"gemini-4"] || [m hasPrefix:@"gemini-3"] ||
+       [m hasPrefix:@"gemini-2.5"] || [m hasPrefix:@"gemini-2.0"])return @1000000;
+    if([m containsString:@"claude-"])return claudeWindow(@{},@{@"model":m});
+    return nil;
+}
+
+static NSString *antigravityVerb(NSString *tool) {
+    NSString *t=tool.lowercaseString;
+    if(!t.length)return nil;
+    if([@[@"run_command",@"manage_task",@"run_workflow",@"send_command_input",@"command_status"] containsObject:t])return @"Running";
+    if([@[@"edit_file",@"write_file",@"replace_file_content",@"multi_replace_file_content",@"write_to_file"] containsObject:t])return @"Editing";
+    if([@[@"read_file",@"view_file",@"view_file_outline",@"view_code_item",@"view_file_chunk",@"read_url_content",
+          @"browser",@"open_browser_url",@"read_browser_page"] containsObject:t])return @"Viewing";
+    if([@[@"search_web",@"search_marketplace",@"grep_search",@"find_by_name",@"list_dir",@"code_search"] containsObject:t])return @"Searching";
+    if([t isEqual:@"ask_question"])return @"Waiting";
+    return @"Using tools";
+}
+
+// Walk Antigravity's transcript.jsonl backward for the latest context reading,
+// current-turn tool count, and recent tool activity. Never retain text bodies.
+static ContextUsage *readAntigravityTail(int fd,off_t length) {
+    char bytes[blockSize];
+    off_t tailStart=MAX(0,length-tailLimit),end=length,pos=length;
+    ContextUsage *reading=nil;
+    NSString *activity=nil;
+    NSUInteger toolCount=0;
+    BOOL foundPrompt=NO,truncated=NO,sawRecord=NO;
+    while(pos && !(reading && foundPrompt)){
+        off_t lower=reading?tailStart:0;
+        if(pos<=lower)break;
+        size_t chunk=MIN(pos-lower,blockSize);
+        pos-=chunk;
+        if(pread(fd,bytes,chunk,pos)!=(ssize_t)chunk)return nil;
+        if(pos && !memchr(bytes,'\n',chunk))continue;
+        for(size_t i=chunk;i>0;){
+            i--;
+            if(bytes[i]!='\n' && (pos || i))continue;
+            off_t start=pos+i+(bytes[i]=='\n'),len=end-start;
+            end=pos+i;
+            if(!len)continue;
+            if(start<tailStart){
+                if(reading)break;
+                if(!foundPrompt){truncated=YES;foundPrompt=YES;}
+            }
+            @autoreleasepool {
+                NSData *record=nil;
+                BOOL omittedArray=NO;
+                if(len>recordLimit){
+                    record=smallClaudeRecord(fd,start,len,&omittedArray);
+                    if(!record){if(!foundPrompt)truncated=YES;continue;}
+                }else if(start+len>pos+(off_t)chunk){
+                    NSMutableData *joined=[NSMutableData dataWithLength:len];
+                    if(pread(fd,joined.mutableBytes,len,start)!=len)return nil;
+                    record=joined;
+                }
+                const char *line=record?record.bytes:bytes+(start-pos);
+                size_t available=record?record.length:(size_t)len;
+                BOOL isPlanner=strnstr(line,"\"PLANNER_RESPONSE\"",available)!=NULL;
+                BOOL isUser=!foundPrompt && strnstr(line,"\"USER_INPUT\"",available)!=NULL;
+                if(!isPlanner && !isUser){sawRecord=YES;continue;}
+                if(!record)record=[NSData dataWithBytesNoCopy:(void *)line length:available freeWhenDone:NO];
+                NSDictionary *row=object([NSJSONSerialization JSONObjectWithData:record options:0 error:nil]);
+                NSString *kind=string(row[@"type"]);
+                if([kind isEqual:@"USER_INPUT"]){
+                    if(!sawRecord && !activity)activity=@"Thinking";
+                    sawRecord=YES;
+                    foundPrompt=YES;
+                    if(reading)break;
+                    continue;
+                }
+                if(![kind isEqual:@"PLANNER_RESPONSE"]){sawRecord=YES;continue;}
+                sawRecord=YES;
+                if(omittedArray && !foundPrompt)truncated=YES;
+                NSArray *tools=[row[@"tool_calls"] isKindOfClass:NSArray.class]?row[@"tool_calls"]:nil;
+                if(!foundPrompt)toolCount+=tools.count;
+                if(!activity){
+                    if(tools.count){
+                        NSDictionary *last=object(tools.lastObject);
+                        activity=antigravityVerb(string(last[@"name"]))?:@"Using tools";
+                    }else activity=@"Writing";
+                }
+                if(reading)continue;
+                NSNumber *input=count(row[@"input_tokens"]);
+                NSNumber *cached=count(row[@"cache_read_tokens"]?:@0);
+                if(!input || !cached)continue;
+                NSString *model=string(row[@"model"]);
+                NSNumber *used=@(input.integerValue+cached.integerValue);
+                reading=[[ContextUsage alloc] initWithUsed:used window:antigravityWindow(model)];
+                reading.model=model;
+                if(foundPrompt)break;
+            }
+        }
+    }
+    if(!reading){
+        if(!sawRecord)return nil;
+        reading=[[ContextUsage alloc] initWithUsed:nil window:nil];
+    }
+    reading.activity=activity;
+    reading.partialTools=truncated || (!foundPrompt && tailStart>0);
+    if(!reading.partialTools || toolCount)reading.toolCalls=@(toolCount);
+    return reading;
+}
+
+static ContextUsage *snapshot(NSString *file,NSString *sid,int mode) {
     int fd=open(file.fileSystemRepresentation,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
     if(fd<0)return nil;
     struct stat st;
@@ -297,12 +403,17 @@ static ContextUsage *snapshot(NSString *file,NSString *sid,BOOL codex) {
     dispatch_once(&once,^{cache=[NSCache new];cache.countLimit=64;});
     // A rename can preserve every stat field. The cost reader needs the current
     // source path even when the usage numbers themselves have not changed.
-    NSArray *key=@[file,sid,@(codex),@(st.st_dev),@(st.st_ino)];
+    NSArray *key=@[file,sid,@(mode),@(st.st_dev),@(st.st_ino)];
     ContextUsage *result=[cache objectForKey:key];
     if(!result || result.sourceLength!=st.st_size || result.modified.tv_sec!=st.st_mtimespec.tv_sec ||
        result.modified.tv_nsec!=st.st_mtimespec.tv_nsec){
-        ContextUsage *prior=!codex && canResume(fd,st.st_size,result)?result:nil;
-        result=readTail(fd,st.st_size,codex,sid,prior);
+        if(mode==2){
+            result=readAntigravityTail(fd,st.st_size);
+        }else{
+            BOOL codex=mode==1;
+            ContextUsage *prior=!codex && canResume(fd,st.st_size,result)?result:nil;
+            result=readTail(fd,st.st_size,codex,sid,prior);
+        }
         result.sourceFile=file;
         result.sourceLength=st.st_size;
         result.modified=st.st_mtimespec;
@@ -317,7 +428,19 @@ ContextUsage *codexContext(NSString *home,NSString *sid,NSString *rollout) {
     if(![rollout.lastPathComponent hasSuffix:[sid stringByAppendingString:@".jsonl"]])return nil;
     NSString *prefix=[dir.stringByResolvingSymlinksInPath stringByAppendingString:@"/"];
     if(![rollout.stringByResolvingSymlinksInPath hasPrefix:prefix])return nil;
-    return snapshot(rollout,sid,YES);
+    return snapshot(rollout,sid,1);
+}
+
+ContextUsage *antigravityContext(NSString *home,NSString *conversationID) {
+    if(![[NSUUID alloc] initWithUUIDString:conversationID])return nil;
+    NSString *brain=[home stringByAppendingPathComponent:@".gemini/antigravity/brain"];
+    NSString *path=[[[brain stringByAppendingPathComponent:conversationID]
+                     stringByAppendingPathComponent:@".system_generated/logs"]
+                    stringByAppendingPathComponent:@"transcript.jsonl"];
+    if(![NSFileManager.defaultManager fileExistsAtPath:path])return nil;
+    NSString *prefix=[brain.stringByResolvingSymlinksInPath stringByAppendingString:@"/"];
+    if(![path.stringByResolvingSymlinksInPath hasPrefix:prefix])return nil;
+    return snapshot(path,conversationID,2);
 }
 
 // Never copy the config into our cache. Only Claude model IDs and positive
@@ -455,7 +578,7 @@ static ContextUsage *claudeLog(NSString *projects,NSString *sid,NSString *slug) 
         NSString *path=[[projects stringByAppendingPathComponent:name] stringByAppendingPathComponent:filename];
         if(![NSFileManager.defaultManager fileExistsAtPath:path] ||
            ![path.stringByResolvingSymlinksInPath hasPrefix:prefix])return nil;
-        return snapshot(path,sid,NO);
+        return snapshot(path,sid,0);
     };
     // The registry always wins. Treat a remembered folder as a hint and use
     // the same containment, ownership and freshness checks on every path.

@@ -30,7 +30,7 @@ NSString *providerName(Provider provider);
 @property NSNumber *steps;
 @property(copy) NSString *project;
 @property BOOL subagent;
-@property NSUInteger workers, activeWorkers;
+@property NSUInteger workers, activeWorkers, backgroundTasks;
 - (NSString *)actionText;
 - (NSString *)toolText;
 - (NSString *)identifier;

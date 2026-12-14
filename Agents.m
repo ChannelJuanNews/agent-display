@@ -116,17 +116,21 @@ static InputNeed inputNeed(NSString *status) {
     NSString *s=[[status.lowercaseString componentsSeparatedByCharactersInSet:
         [NSCharacterSet characterSetWithCharactersInString:@" _-"]] componentsJoinedByString:@""];
     if([@[@"permission",@"permissionprompt",@"permissionrequest",@"approval",@"waitingforapproval",
-         @"waitingonapproval",@"sandboxrequest",@"awaitingapproval"] containsObject:s])return ReviewApproval;
+         @"waitingonapproval",@"sandboxrequest",@"awaitingapproval",@"approvalinteraction",
+         @"filepermission"] containsObject:s])return ReviewApproval;
     if([@[@"inputneeded",@"needsinput",@"waitingforinput",@"waitingonuserinput",@"awaitinginput",
-         @"waitingforuserinput",@"askuserquestion",@"question"] containsObject:s])return AnswerQuestion;
+         @"waitingforuserinput",@"askuserquestion",@"question",@"elicitation",
+         @"awaitinguserinput"] containsObject:s])return AnswerQuestion;
     if([@[@"dialogopen",@"workerrequest"] containsObject:s])return CheckDialog;
-    if([@[@"waiting",@"blocked",@"needsattention"] containsObject:s])return CheckAgent;
+    if([@[@"waiting",@"blocked",@"needsattention",@"waitingforuser",@"waitingonuser",
+         @"awaitinguser"] containsObject:s])return CheckAgent;
     return NoInput;
 }
 
 static Phase sessionPhase(NSString *status) {
     NSString *s=status.lowercaseString;
-    if ([@[@"busy",@"working",@"running",@"thinking",@"active",@"processing",@"streaming"] containsObject:s]) return Working;
+    if ([@[@"busy",@"working",@"running",@"thinking",@"active",@"processing",@"streaming",
+           @"canceling",@"cancelling"] containsObject:s]) return Working;
     if (inputNeed(s)) return Waiting;
     if ([s isEqual:@"shell"]) return Shell;
     if ([s isEqual:@"idle"]) return Idle;
@@ -569,10 +573,159 @@ static NSString *workspaceLabel(NSString *uris) {
     if(![paths isKindOfClass:NSArray.class])return nil;
     for(id value in paths) {
         NSURL *url=[NSURL URLWithString:string(value)];
-        if(url.isFileURL && url.lastPathComponent.length && ![url.lastPathComponent isEqual:@"/"])
+        if(url.isFileURL && url.lastPathComponent.length && ![url.lastPathComponent isEqual:@"/"]) {
+            if([url.path containsString:@"/.gemini/antigravity/worktrees/"])continue;
             return shortLabel(nil,url.path,@"Workspace");
+        }
     }
     return nil;
+}
+
+typedef struct {
+    InputNeed waitingNeed;
+    BOOL archived, hasActiveChildren, notFullyIdle, killed, interrupted, cloud, hasRunningSubagents;
+    uint32_t trajectoryType, terminationReason, backgroundTasks;
+} AntigravitySummary;
+
+static BOOL pbVarint(const uint8_t *buf,size_t len,size_t *pos,uint64_t *out) {
+    uint64_t v=0;
+    for(unsigned shift=0;shift<64;shift+=7){
+        if(*pos>=len)return NO;
+        uint8_t b=buf[(*pos)++];
+        v|=(uint64_t)(b&0x7f)<<shift;
+        if(!(b&0x80)){*out=v;return YES;}
+    }
+    return NO;
+}
+
+static BOOL pbSkip(const uint8_t *buf,size_t len,size_t *pos,uint64_t wt) {
+    uint64_t v=0;
+    switch(wt){
+        case 0: return pbVarint(buf,len,pos,&v);
+        case 1: if(len-*pos<8)return NO; *pos+=8; return YES;
+        case 2: if(!pbVarint(buf,len,pos,&v) || v>len-*pos)return NO; *pos+=(size_t)v; return YES;
+        case 5: if(len-*pos<4)return NO; *pos+=4; return YES;
+        default: return NO;
+    }
+}
+
+static InputNeed higherNeed(InputNeed a,InputNeed b) {
+    static const int rank[]={0,1,4,3,2};
+    return rank[b]>rank[a]?b:a;
+}
+
+static InputNeed parseRequestedInteraction(const uint8_t *buf,size_t len) {
+    size_t pos=0;
+    InputNeed need=NoInput;
+    while(pos<len){
+        uint64_t tag=0;
+        if(!pbVarint(buf,len,&pos,&tag))break;
+        uint64_t fn=tag>>3,wt=tag&7;
+        if(!pbSkip(buf,len,&pos,wt))break;
+        if(fn==20 || fn==22)need=higherNeed(need,AnswerQuestion);
+        else if((fn>=2 && fn<=5) || (fn>=7 && fn<=9) || (fn>=13 && fn<=19) || fn==21 || fn==23)
+            need=higherNeed(need,ReviewApproval);
+    }
+    return need;
+}
+
+static InputNeed parseWaitingStep(const uint8_t *buf,size_t len) {
+    // CortexTrajectoryStepWithIndex { 1: Step step, 2: uint32 step_index }
+    size_t pos=0;
+    const uint8_t *stepBuf=NULL;
+    size_t stepLen=0;
+    while(pos<len){
+        uint64_t tag=0;
+        if(!pbVarint(buf,len,&pos,&tag))break;
+        uint64_t fn=tag>>3,wt=tag&7;
+        if(fn==1 && wt==2){
+            uint64_t sl=0;
+            if(!pbVarint(buf,len,&pos,&sl) || sl>len-pos)break;
+            stepBuf=buf+pos;stepLen=(size_t)sl;pos+=(size_t)sl;
+        }else if(!pbSkip(buf,len,&pos,wt))break;
+    }
+    if(!stepBuf)return CheckDialog;
+    uint64_t stepType=0,stepStatus=0;
+    InputNeed interaction=NoInput;
+    pos=0;
+    while(pos<stepLen){
+        uint64_t tag=0;
+        if(!pbVarint(stepBuf,stepLen,&pos,&tag))break;
+        uint64_t fn=tag>>3,wt=tag&7;
+        if(fn==1 && wt==0){if(!pbVarint(stepBuf,stepLen,&pos,&stepType))break;}
+        else if(fn==4 && wt==0){if(!pbVarint(stepBuf,stepLen,&pos,&stepStatus))break;}
+        else if(fn==56 && wt==2){
+            uint64_t il=0;
+            if(!pbVarint(stepBuf,stepLen,&pos,&il) || il>stepLen-pos)break;
+            interaction=higherNeed(interaction,parseRequestedInteraction(stepBuf+pos,(size_t)il));
+            pos+=(size_t)il;
+        }else if(!pbSkip(stepBuf,stepLen,&pos,wt))break;
+    }
+    // Ignore non-waiting entries if status is explicitly set to something other than WAITING (9).
+    if(stepStatus && stepStatus!=9)return NoInput;
+    if(interaction)return interaction;
+    if(stepType==138)return AnswerQuestion;
+    if(stepType==21 || stepType==38 || stepType==82 || stepType==56 || stepType==57 ||
+       (stepType>=61 && stepType<=68) || (stepType>=74 && stepType<=80) || stepType==85 ||
+       stepType==88 || stepType==96 || stepType==97 || stepType==100 || stepType==113 ||
+       (stepType>=120 && stepType<=125))return ReviewApproval;
+    return CheckDialog;
+}
+
+static BOOL parseAnnotationsArchived(const uint8_t *buf,size_t len) {
+    size_t pos=0;
+    while(pos<len){
+        uint64_t tag=0;
+        if(!pbVarint(buf,len,&pos,&tag))break;
+        uint64_t fn=tag>>3,wt=tag&7;
+        if(fn==3 && wt==0){
+            uint64_t v=0;
+            if(!pbVarint(buf,len,&pos,&v))break;
+            if(v)return YES;
+        }else if(!pbSkip(buf,len,&pos,wt))break;
+    }
+    return NO;
+}
+
+// Decode only numeric/enum state from CascadeTrajectorySummary. Never read
+// titles, previews, messages, commands, or prompt bodies.
+static AntigravitySummary parseAntigravitySummary(const void *bytes,int length) {
+    AntigravitySummary out={0};
+    if(!bytes || length<=0 || length>4*1024*1024)return out;
+    const uint8_t *buf=bytes;
+    size_t len=(size_t)length,pos=0;
+    while(pos<len){
+        uint64_t tag=0;
+        if(!pbVarint(buf,len,&pos,&tag))break;
+        uint64_t fn=tag>>3,wt=tag&7;
+        if(wt==0){
+            uint64_t v=0;
+            if(!pbVarint(buf,len,&pos,&v))break;
+            if(fn==18)out.hasActiveChildren=v!=0;
+            else if(fn==21)out.notFullyIdle=v!=0;
+            else if(fn==22)out.trajectoryType=(uint32_t)v;
+            else if(fn==23)out.killed=v!=0;
+            else if(fn==25)out.interrupted=v!=0;
+            else if(fn==27)out.cloud=v!=0;
+            else if(fn==28)out.terminationReason=(uint32_t)v;
+            else if(fn==29)out.backgroundTasks=(uint32_t)MIN(v,999ULL);
+            else if(fn==30)out.hasRunningSubagents=v!=0;
+        }else if(wt==2){
+            uint64_t sl=0;
+            if(!pbVarint(buf,len,&pos,&sl) || sl>len-pos)break;
+            if(fn==8)out.waitingNeed=higherNeed(out.waitingNeed,parseWaitingStep(buf+pos,(size_t)sl));
+            else if(fn==15)out.archived|=parseAnnotationsArchived(buf+pos,(size_t)sl);
+            pos+=(size_t)sl;
+        }else if(!pbSkip(buf,len,&pos,wt))break;
+    }
+    return out;
+}
+
+static BOOL internalAntigravityTrajectory(uint32_t type) {
+    // Skip internal helper trajectories (supercomplete, checkpoints, applier,
+    // judges, brain/knowledge updates, commit-message generation).
+    return type==3 || type==6 || type==11 || type==12 || type==13 ||
+           type==14 || type==16 || type==21 || type==23;
 }
 
 // Antigravity closes the WAL and its shared memory when idle. Do not recreate
@@ -613,43 +766,102 @@ static NSArray *readAntigravity(NSString *home,Roster *previous,Roster *next) {
     struct stat st={0};
     BOOL checkpoint=NO;
     sqlite3 *db=openAntigravityIndex(file,&checkpoint,&st);
-    // Only display metadata. Never read titles, previews, messages or raw summaries.
+    // Only display metadata and numeric/enum state from raw_summary. Never read
+    // titles, previews, messages, commands, or prompt text.
+    BOOL rich=YES;
     sqlite3_stmt *rows=statement(db,
         "SELECT conversation_id,parent_conversation_id,workspace_uris,agent_name,status,step_count,"
-        "strftime('%s',last_modified_time),not_fully_idle FROM conversation_summaries "
+        "strftime('%s',last_modified_time),not_fully_idle,strftime('%s',last_user_input_time),raw_summary "
+        "FROM conversation_summaries "
         "WHERE killed=0 AND (nesting_depth=0 OR not_fully_idle OR status!='CASCADE_RUN_STATUS_IDLE') "
         "ORDER BY nesting_depth,conversation_id");
-    NSMutableArray *visible=[NSMutableArray array];
+    if(!rows){
+        rich=NO;
+        rows=statement(db,
+            "SELECT conversation_id,parent_conversation_id,workspace_uris,agent_name,status,step_count,"
+            "strftime('%s',last_modified_time),not_fully_idle FROM conversation_summaries "
+            "WHERE killed=0 AND (nesting_depth=0 OR not_fully_idle OR status!='CASCADE_RUN_STATUS_IDLE') "
+            "ORDER BY nesting_depth,conversation_id");
+    }
+    NSMutableArray<Session *> *roots=[NSMutableArray array];
+    NSMutableDictionary<NSString *,NSMutableArray<Session *> *> *childrenByRoot=[NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *,Session *> *byID=[NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *,Session *> *rootByID=[NSMutableDictionary dictionary];
     int rc=SQLITE_ERROR;
     while(rows && (rc=sqlite3_step(rows))==SQLITE_ROW) {
         NSString *key=col(rows,0),*parentID=col(rows,1);
         if(![[NSUUID alloc] initWithUUIDString:key])continue;
         Session *parent=byID[parentID];
+        AntigravitySummary summary={0};
+        if(rich){
+            const void *blob=sqlite3_column_blob(rows,9);
+            int blobLen=sqlite3_column_bytes(rows,9);
+            summary=parseAntigravitySummary(blob,blobLen);
+        }
+        if(summary.killed || summary.archived || internalAntigravityTrajectory(summary.trajectoryType))continue;
         NSString *status=col(rows,4);
         NSString *prefix=@"CASCADE_RUN_STATUS_";
         if([status hasPrefix:prefix])status=[status substringFromIndex:prefix.length];
+        BOOL canceling=[status.lowercaseString isEqual:@"canceling"] || [status.lowercaseString isEqual:@"cancelling"];
         Phase phase=sessionPhase(status);
+        InputNeed need=phase==Waiting?inputNeed(status):NoInput;
+        if(summary.waitingNeed){
+            phase=Waiting;
+            need=higherNeed(need,summary.waitingNeed);
+        }else if(phase==Idle){
+            if(summary.terminationReason==1 || summary.terminationReason==11)phase=Failed;
+            else if(summary.interrupted || summary.terminationReason==2)phase=Paused;
+        }
         double updated=sqlite3_column_double(rows,6);
+        double lastInput=rich?sqlite3_column_double(rows,8):0;
+        BOOL notFullyIdle=sqlite3_column_int(rows,7) || summary.notFullyIdle ||
+                          summary.hasActiveChildren || summary.hasRunningSubagents || summary.backgroundTasks>0;
         BOOL busy=phase==Working || phase==Waiting;
         if(parentID.length) {
-            if(!parent || (!busy && !sqlite3_column_int(rows,7)))continue;
-        } else if(![held containsObject:key] && !(busy && updated>=floor(launched)))continue;
+            if(!parent || (!busy && !notFullyIdle))continue;
+        } else {
+            BOOL focused=[held containsObject:key];
+            if(!focused && !((busy || notFullyIdle) && updated>=floor(launched)))continue;
+            if(summary.cloud && !focused)continue;
+        }
         Session *s=[Session new];s.provider=ProviderAntigravity;s.key=key;
         s.tag=[key substringToIndex:4].uppercaseString;
         s.subagent=parent!=nil;
         s.project=parent.project?:workspaceLabel(col(rows,2));
         s.label=parent?shortLabel(col(rows,3),nil,@"Subagent"):s.project?:@"Antigravity";
         s.phase=phase;
-        if(phase==Waiting)s.need=inputNeed(status);
+        if(phase==Waiting)s.need=need;
         s.steps=@(sqlite3_column_int64(rows,5));
+        s.backgroundTasks=summary.backgroundTasks;
         s.opened=launched;
-        s.since=MAX(launched,updated);
-        if(parent){parent.workers++;if(busy)parent.activeWorkers++;}
+        s.since=(phase==Working && lastInput>=floor(launched) && lastInput<=updated+5)?lastInput:MAX(launched,updated);
+        s.context=antigravityContext(home,key);
+        if(s.context){
+            s.toolCalls=s.context.toolCalls;
+            s.partialTools=s.context.partialTools;
+        }
+        if(phase==Working)s.activity=canceling?@"Canceling":s.context.activity;
+        else if(phase==Idle && s.backgroundTasks)
+            s.activity=s.backgroundTasks==1?@"1 bg task":[NSString stringWithFormat:@"%lu bg tasks",(unsigned long)s.backgroundTasks];
+        if(parent){
+            Session *root=rootByID[parentID]?:parent;
+            rootByID[key]=root;
+            root.workers++;
+            if(busy)root.activeWorkers++;
+            [childrenByRoot[root.key] addObject:s];
+        }else{
+            rootByID[key]=s;
+            childrenByRoot[key]=[NSMutableArray array];
+            [roots addObject:s];
+        }
         byID[key]=s;
-        [visible addObject:s];
     }
     sqlite3_finalize(rows);sqlite3_close(db);
+    NSMutableArray *visible=[NSMutableArray array];
+    for(Session *root in roots){
+        [visible addObject:root];
+        [visible addObjectsFromArray:childrenByRoot[root.key]];
+    }
     double now=NSDate.date.timeIntervalSince1970;
     if(rc==SQLITE_DONE && (!checkpoint || unchangedCheckpoint(file,st))){
         next.antigravityRead=now;

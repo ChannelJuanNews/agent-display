@@ -69,12 +69,28 @@ int main(void){
         EXPECT(a.costMenu.numberOfItems==2 && [a.costMenu.itemArray.lastObject.title isEqual:@"No open sessions"]);
         Session *worker=[Session new];worker.provider=ProviderAntigravity;worker.subagent=YES;
         worker.label=@"Verifier";worker.project=@"Demo";worker.tag=@"D712";worker.steps=@19;worker.phase=Working;
+        worker.backgroundTasks=1;
         a.listed.antigravity=@[worker];
         [a menuNeedsUpdate:a.sessionMenu];[a menuNeedsUpdate:a.costMenu];
         EXPECT([a.sessionMenu.itemArray.firstObject.title isEqual:@"Antigravity"]);
         EXPECT([a.sessionMenu.itemArray.lastObject.title containsString:@"19 steps"] &&
-               [a.sessionMenu.itemArray.lastObject.title containsString:@"Demo"]);
-        EXPECT([a.costMenu.itemArray.lastObject.title containsString:@"excluded"]);
+               [a.sessionMenu.itemArray.lastObject.title containsString:@"Demo"] &&
+               [a.sessionMenu.itemArray.lastObject.title containsString:@"1 bg task"]);
+        EXPECT([a.costMenu.itemArray.lastObject.title containsString:@"No estimate available"]);
+        worker.context=[[ContextUsage alloc] initWithUsed:@125000 window:@1000000];
+        worker.cost=[[SessionCost alloc] initWithDollars:1.45 child:0 requests:9 partial:NO today:1.45];
+        worker.toolCalls=@4;
+        [a menuNeedsUpdate:a.sessionMenu];[a menuNeedsUpdate:a.costMenu];
+        EXPECT([a.sessionMenu.itemArray.lastObject.title containsString:@"125,000 / 1,000,000 tokens (12%)"] &&
+               [a.sessionMenu.itemArray.lastObject.title containsString:@"4 calls"]);
+        EXPECT([a.costMenu.itemArray[1].title isEqual:@"Today so far: $1.45 USD across open sessions"]);
+        EXPECT([a.costMenu.itemArray.lastObject.title containsString:@"$1.45 USD · 9 requests"]);
+        Session *placeholder=[Session new];placeholder.provider=ProviderAntigravity;
+        placeholder.label=@"Antigravity";placeholder.tag=@"App";placeholder.phase=Open;placeholder.activity=@"No active session";
+        a.listed.antigravity=@[placeholder];
+        [a menuNeedsUpdate:a.costMenu];
+        EXPECT([a.costMenu.itemArray.lastObject.title isEqual:@"No active session"]);
+        a.listed.antigravity=@[worker];
         worker.phase=Waiting;worker.need=AnswerQuestion;
         [a showRequests:a.listed.waiting fresh:NO];[a menuNeedsUpdate:a.sessionMenu];
         EXPECT([a.attention.title containsString:@"Antigravity"] && [a.attention.title containsString:@"Answer question"]);

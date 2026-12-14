@@ -14,6 +14,7 @@ NSString *todayCostText(Roster *roster) {
     BOOL priced=NO,partial=NO;
     for (NSArray *group in roster.groups) {
         for (Session *s in group) {
+            if (s.antigravity && !s.steps && !s.context && !s.cost) continue;
             SessionCost *cost=s.cost;
             if (!cost) {partial=YES;continue;}
             priced=YES;
@@ -40,10 +41,11 @@ NSString *todayCostText(Roster *roster) {
 }
 @end
 
-// Standard, global text-token prices in USD per million, checked 2026-12-13.
+// Standard, global text-token prices in USD per million, checked 2026-12-14.
 // https://developers.openai.com/api/docs/pricing
 // https://developers.openai.com/api/docs/models/gpt-6.3-astra
 // https://platform.claude.com/docs/en/about-claude/pricing
+// https://ai.google.dev/gemini-api/docs/pricing
 typedef struct {
     NSString *__unsafe_unretained model;
     double input,read,write,extendedWrite,output;
@@ -77,7 +79,11 @@ static const Rate prices[]={
     {@"claude-opus-4-5",5,.50,6.25,10,25},
     {@"claude-sonnet-4-6",3,.30,3.75,6,15},
     {@"claude-sonnet-4-5",3,.30,3.75,6,15},
-    {@"claude-haiku-4-5",1,.10,1.25,2,5}
+    {@"claude-haiku-4-5",1,.10,1.25,2,5},
+    {@"gemini-4-carbon",4,.20,0,0,20},
+    {@"gemini-4-argon",4,.20,0,0,20},
+    {@"gemini-4-neon",3,.15,0,0,15},
+    {@"gemini-4-hydrogen",1.50,.075,0,0,7.50}
 };
 
 static NSDictionary *dict(id v){return [v isKindOfClass:NSDictionary.class]?v:nil;}
@@ -91,7 +97,12 @@ static NSString *baseModel(NSString *model){
     NSString *s=model.lowercaseString;
     if([s hasSuffix:@"[1m]"])s=[s substringToIndex:s.length-4];
     NSRange version=[s rangeOfString:@"-(20[0-9]{2}-?[0-9]{2}-?[0-9]{2})$" options:NSRegularExpressionSearch];
-    return version.location==NSNotFound?s:[s substringToIndex:version.location];
+    if(version.location!=NSNotFound)s=[s substringToIndex:version.location];
+    if([s hasPrefix:@"gemini-"]){
+        NSRange effort=[s rangeOfString:@"-(minimal|low|medium|high|xhigh|preview|exp)$" options:NSRegularExpressionSearch];
+        if(effort.location!=NSNotFound)s=[s substringToIndex:effort.location];
+    }
+    return s;
 }
 
 // Four disjoint categories for Codex. Reasoning is included in output.
@@ -110,17 +121,19 @@ static Usage codexUsage(NSDictionary *d){
     if(input<0 || r<0 || w<0)return (Usage){-1,0,0,0};
     return (Usage){input-r-w,r,w,number(d[@"output_tokens"])};
 }
-static double price(NSString *model,Usage u,long long extended,BOOL codex){
+static double price(NSString *model,Usage u,long long extended,Provider provider){
     if(!valid(u) || extended<0 || extended>u.write)return -1;
     long long prompt=u.input+u.read+u.write;
     for(size_t i=0;i<sizeof(prices)/sizeof(*prices);i++){
         Rate p=prices[i];
-        if(![p.model isEqual:model] || codex!=[p.model hasPrefix:@"gpt-"])continue;
+        if(![p.model isEqual:model])continue;
+        if(provider==ProviderCodex && ![p.model hasPrefix:@"gpt-"])continue;
+        if(provider==ProviderClaude && ![p.model hasPrefix:@"claude-"])continue;
         if(u.write && !p.write)return -1;
         double input=u.input*p.input+u.read*p.read+(u.write-extended)*p.write+extended*p.extendedWrite;
         double output=u.output*p.output;
         // Apply thresholds to this request, never to a session's cumulative total.
-        if(codex && prompt>272000){input*=2;output*=1.5;}
+        if([p.model hasPrefix:@"gpt-"] && prompt>272000){input*=2;output*=1.5;}
         if([model isEqual:@"claude-haiku-5-5"] && prompt>100000){input*=5;output*=5;}
         return (input+output)/1000000.;
     }
@@ -130,7 +143,7 @@ static double price(NSString *model,Usage u,long long extended,BOOL codex){
 // The local calendar day of a record's ISO 8601 UTC timestamp, or LLONG_MIN.
 // Parsed by hand because history backfills can hold many thousands of rows.
 static long long localDay(NSDictionary *row){
-    NSString *stamp=str(row[@"timestamp"]);
+    NSString *stamp=str(row[@"timestamp"])?:str(row[@"created_at"]);
     struct tm t={0};
     if(stamp.length<19 || sscanf(stamp.UTF8String,"%4d-%2d-%2dT%2d:%2d:%2d",&t.tm_year,&t.tm_mon,&t.tm_mday,&t.tm_hour,&t.tm_min,&t.tm_sec)!=6)
         return LLONG_MIN;
@@ -206,7 +219,7 @@ static long long today(void){
         if(!valid(delta(increment,last)) || empty(last))return;
         increment=last;
     }
-    double usd=price(self.model,increment,0,YES);
+    double usd=price(self.model,increment,0,ProviderCodex);
     if(usd<0){self.partial=YES;return;}
     self.usd+=usd;self.requests++;
     [self add:usd on:row];
@@ -226,7 +239,7 @@ static long long today(void){
                  number(u[@"cache_creation_input_tokens"]?:@0),number(u[@"output_tokens"])};
     long long hour=number(dict(u[@"cache_creation"])[@"ephemeral_1h_input_tokens"]?:@0);
     if(empty(usage))return;
-    double usd=price(baseModel(str(msg[@"model"])),usage,hour,NO);
+    double usd=price(baseModel(str(msg[@"model"])),usage,hour,ProviderClaude);
     if(usd<0){self.partial=YES;return;}
     // A worker reply can later appear in the parent log. Rebuild that one
     // session in normal file order to preserve the day and worker attribution.
@@ -239,12 +252,31 @@ static long long today(void){
     [self add:change on:row];
     if(source)self.children+=change;
 }
+- (void)readAntigravity:(NSDictionary *)row {
+    if(![row[@"type"] isEqual:@"PLANNER_RESPONSE"])return;
+    long long step=number(row[@"step_index"]);
+    NSString *rawKey=step>=0?[NSString stringWithFormat:@"ag-step:%lld",step]:str(row[@"created_at"]);
+    if(!rawKey.length || rawKey.length>256){self.partial=YES;return;}
+    Usage usage={number(row[@"input_tokens"]),number(row[@"cache_read_tokens"]?:@0),0,number(row[@"output_tokens"])};
+    if(!valid(usage)){self.partial=YES;return;}
+    if(empty(usage))return;
+    double usd=price(baseModel(str(row[@"model"])),usage,0,ProviderAntigravity);
+    if(usd<0){self.partial=YES;return;}
+    NSString *key=opaqueKey(rawKey);
+    NSArray<NSNumber *> *prior=self.messages[key];
+    if(prior && usd<=prior.firstObject.doubleValue)return;
+    self.messages[key]=@[@(usd),@0];
+    if(!prior)self.requests++;
+    double change=usd-prior.firstObject.doubleValue;
+    self.usd+=change;
+    [self add:change on:row];
+}
 @end
 
 static NSArray<NSString *> *logFiles(Session *s){
     NSString *main=s.context.sourceFile;
     if(!main.length)return @[];
-    if(s.codex)return @[main];
+    if(s.codex || s.antigravity)return @[main];
     NSString *dir=[main.stringByDeletingPathExtension stringByAppendingPathComponent:@"subagents"];
     NSMutableArray *paths=[NSMutableArray array];
     NSFileManager *fm=NSFileManager.defaultManager;
@@ -278,7 +310,7 @@ static const NSUInteger rateCount=sizeof(prices)/sizeof(*prices);
 static NSString *cacheRules(NSString *zone) {
     // Bump the format when changing the accounting rules. Table edits and
     // timezone changes invalidate the cached dollar amounts automatically.
-    NSMutableString *rules=[NSMutableString stringWithFormat:@"1/%@",zone];
+    NSMutableString *rules=[NSMutableString stringWithFormat:@"2/%@",zone];
     for(NSUInteger i=0;i<rateCount;i++){
         Rate p=prices[i];
         [rules appendFormat:@"|%@/%.17g/%.17g/%.17g/%.17g/%.17g",p.model,p.input,p.read,p.write,p.extendedWrite,p.output];
@@ -392,6 +424,7 @@ static BOOL readLog(Ledger *book,Session *s,NSString *path,NSUInteger source,BOO
         *bytes+=n;
         size_t prefix=MIN((size_t)n,1024);
         BOOL candidate=s.codex?(strnstr(line,"\"token_count\"",prefix) || strnstr(line,"\"turn_context\"",prefix)):
+                       s.antigravity?(strnstr(line,"\"input_tokens\"",prefix)!=NULL || strnstr(line,"\"PLANNER_RESPONSE\"",(size_t)n)!=NULL):
                                      strnstr(line,"\"assistant\"",prefix)!=NULL;
         BOOL complete=line[n-1]=='\n';
         if(candidate && n>8*1024*1024){book.partial=YES;}
@@ -402,6 +435,7 @@ static BOOL readLog(Ledger *book,Session *s,NSString *path,NSUInteger source,BOO
                 if(!obj && !complete)break;
                 if(!obj)book.partial=YES;
                 else if(s.codex)[book readCodex:obj];
+                else if(s.antigravity)[book readAntigravity:obj];
                 else [book readClaude:obj session:s.key source:source];
                 if(book.needsReplay)break;
             }
@@ -455,7 +489,7 @@ static BOOL readFiles(Ledger *book,Session *s,NSArray<NSString *> *paths,BOOL re
     }
     uint64_t bytes=0;
     NSMutableSet *closed=[NSMutableSet setWithArray:books.allKeys];
-    for(NSArray *group in @[roster.codex?:@[],roster.claude?:@[]]){
+    for(NSArray *group in roster.groups){
         for(Session *s in group){
             s.cost=nil;
             NSArray<NSString *> *paths=logFiles(s);

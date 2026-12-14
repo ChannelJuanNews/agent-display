@@ -142,8 +142,8 @@ static int copyFrame(NSString *dest){
         Session *first=group.firstObject;
         [menu addItem:NSMenuItem.separatorItem];
         [menu addItem:[NSMenuItem sectionHeaderWithTitle:providerName(first.provider)]];
-        if(first.antigravity){
-            [menu addItemWithTitle:@"Token usage unavailable · excluded from today’s estimate" action:NULL keyEquivalent:@""];
+        if(first.antigravity && group.count==1 && !first.steps && !first.context && !first.cost){
+            [menu addItemWithTitle:first.activity?:@"No active session" action:NULL keyEquivalent:@""];
             continue;
         }
         for(Session *s in group){
@@ -173,9 +173,11 @@ static int copyFrame(NSString *dest){
             NSString *name=waiting?[NSString stringWithFormat:@"%@  ·  %@",providerName(s.provider),s.label]:s.label;
             NSString *label=[NSString stringWithFormat:@"%@  ·  %@  —  %@  %@",name,s.tag,waiting?s.actionText:s.activity?:phaseName(s.phase),elapsedTime(s.since,NSDate.date.timeIntervalSince1970)];
             if(s.antigravity){
+                if(s.context)label=[label stringByAppendingFormat:@"  ·  %@",s.context.summary];
                 if(s.steps)label=[label stringByAppendingFormat:@"  ·  %@ steps",s.steps];
                 if(s.subagent && s.project)label=[label stringByAppendingFormat:@"  ·  %@",s.project];
                 if(s.workers)label=[label stringByAppendingFormat:@"  ·  %lu/%lu workers active",s.activeWorkers,s.workers];
+                if(s.backgroundTasks)label=[label stringByAppendingFormat:@"  ·  %lu bg %@",s.backgroundTasks,s.backgroundTasks==1?@"task":@"tasks"];
             }else label=[label stringByAppendingFormat:@"  ·  %@",s.context.summary?:@"Context unavailable"];
             if(s.toolCalls)label=[label stringByAppendingFormat:@"  ·  %@ calls",s.toolText];
             NSMenuItem *row=[[NSMenuItem alloc] initWithTitle:label action:NULL keyEquivalent:@""];

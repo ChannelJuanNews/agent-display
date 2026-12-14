@@ -289,14 +289,15 @@ static void detailLine(Session *s,int left,int end,int base,int bg,BOOL big) {
     BOOL waiting=s.phase==Waiting;
     int width=end-left;
     int label=mix(bg,white,.71),amount=s.cost?0xADF2D6:muted;
-    if(s.antigravity){
+    if(s.antigravity && !s.context && !s.cost && !s.toolCalls){
         if(waiting){
             box(left,base-(big?26:19),width,big?35:25,statusColor(Waiting));
             text(s.actionText,(left+end)/2,base,big?20:17,width-10,0x2B210D,B,1);
         }else if(s.steps){
-            NSString *key=s.workers?@"Workers":s.subagent?@"Project":@"Role";
+            NSString *key=s.workers?@"Workers":s.subagent?@"Project":s.backgroundTasks?@"Tasks":@"Role";
             NSString *value=s.workers?[NSString stringWithFormat:@"%lu/%lu active",s.activeWorkers,s.workers]:
-                            s.subagent?s.project?:@"Local":@"Main agent";
+                            s.subagent?s.project?:@"Local":
+                            s.backgroundTasks?[NSString stringWithFormat:@"%lu background",s.backgroundTasks]:@"Main agent";
             int gap=ceil(measured(key,big?21:18,M))+10;
             text(key,left,base,big?21:18,gap-10,label,M,0);
             text(value,end,base,big?23:20,width-gap,lilac,B,2);
@@ -346,11 +347,12 @@ int contextLevel(Session *s) {
     if(!c.used || c.window.integerValue<=0)return 0;
     // Whole percents, so 85% means 85% on every window size.
     long long percent=c.used.longLongValue*100/c.window.longLongValue;
-    long long warn=s.codex?85:75,critical=s.codex?95:85;
+    BOOL claude=s.provider==ProviderClaude;
+    long long warn=claude?75:85,critical=claude?85:95;
     return percent>=critical?2:percent>=warn?1:0;
 }
 static void contextLine(Session *s,int left,int end,int base,int bg,BOOL big) {
-    if(s.antigravity){
+    if(s.antigravity && !s.context){
         if(s.steps){
             text(@"Steps",left,base,big?24:20,85,muted,B,0);
             text(s.steps.stringValue,end,base,big?29:24,end-left-92,lilac,B,2);
@@ -361,7 +363,7 @@ static void contextLine(Session *s,int left,int end,int base,int bg,BOOL big) {
     ContextUsage *c=s.context;
     BOOL known=c.used && c.window.integerValue>0;
     double fraction=known?MIN(1.,c.used.doubleValue/c.window.doubleValue):0.;
-    int accent=s.codex?0x66DEFF:0xFFAC85;
+    int accent=s.codex?0x66DEFF:s.antigravity?lilac:0xFFAC85;
     int level=contextLevel(s);
     if(level==2)accent=0xFF837D;
     else if(level==1)accent=0xFFD75B;
@@ -455,7 +457,20 @@ static void largeAgent(Session *s,int x,int width,int bg,int frame,double now) {
     }
     title(s.label,mid,274,46,width-48,1);
     NSString *idText=s.identifier;
-    if(s.activity.length && !alert && !s.antigravity)idText=[NSString stringWithFormat:@"%@ · %@",s.activity,s.tag];
+    if(s.antigravity && s.steps){
+        if(s.workers){
+            NSString *wk=[NSString stringWithFormat:@"%lu/%lu workers",s.activeWorkers,s.workers];
+            idText=(s.activity.length && !alert)?[NSString stringWithFormat:@"%@ · %@",s.activity,wk]
+                                                :[NSString stringWithFormat:@"%@ · %@",wk,s.tag];
+        }else if(s.subagent && s.project.length){
+            idText=(s.activity.length && !alert)?[NSString stringWithFormat:@"%@ · %@",s.activity,s.project]
+                                                :[NSString stringWithFormat:@"%@ · %@",s.project,s.tag];
+        }else if(s.activity.length && !alert){
+            idText=[NSString stringWithFormat:@"%@ · %@",s.activity,s.tag];
+        }
+    }else if(s.activity.length && !alert && !s.antigravity){
+        idText=[NSString stringWithFormat:@"%@ · %@",s.activity,s.tag];
+    }
     text(idText,mid,309,26,width-44,muted,CODE,1);
     statusLine(s,x,width,420,bg,frame,now,YES);
 }
@@ -498,8 +513,18 @@ static void group(NSArray<Session *> *agents,Provider provider,int x,int width,i
         CGContextScaleCTM(ctx,.68,.68);
         bot(0,0,s,frame);
         CGContextRestoreGState(ctx);
-        NSString *badge=s.antigravity && w>=390?s.identifier:s.activity.length&&w>330&&!alert?s.activity:s.tag;
-        text(badge,left+w-16,top+45,w<320?22:26,w-(px-left)-140,s.activity.length?a:muted,CODE,2);
+        NSString *badge=s.tag;
+        int badgeColor=muted;
+        if(s.activity.length && w>330 && !alert && (!s.antigravity || s.steps)){
+            badge=s.activity;
+            badgeColor=s.phase==Working?a:muted;
+        }else if(s.antigravity && s.workers && w>=310){
+            badge=[NSString stringWithFormat:@"%lu/%lu wk",s.activeWorkers,s.workers];
+            badgeColor=lilac;
+        }else if(s.antigravity && w>=390){
+            badge=s.identifier;
+        }
+        text(badge,left+w-16,top+45,w<320?22:26,w-(px-left)-140,badgeColor,CODE,2);
         title(s.label,px,top+90,w<320?31:33,w-2*(px-left),0);
         statusLine(s,left,w,mid+61,panel,frame,now,NO);
     }

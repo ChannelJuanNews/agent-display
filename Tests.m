@@ -822,17 +822,19 @@ static void testTodayHeader(void) {
     puts("PASS  Daily header • lifetime totals stay separate, sub-cent and partial amounts, stable provider and alert areas");
 }
 static void testContextLevels(void) {
-    // Claude warns before its auto-compaction near 92%; Codex keeps 85/95.
+    // Claude warns before its auto-compaction near 92%; Codex and Antigravity keep 85/95.
     Session *s=[Session new];
-    long long cases[][3]={{0,74,0},{0,75,1},{0,84,1},{0,85,2},{0,93,2},{1,84,0},{1,85,1},{1,94,1},{1,95,2}};
+    long long cases[][3]={{ProviderClaude,74,0},{ProviderClaude,75,1},{ProviderClaude,84,1},{ProviderClaude,85,2},{ProviderClaude,93,2},
+                          {ProviderCodex,84,0},{ProviderCodex,85,1},{ProviderCodex,94,1},{ProviderCodex,95,2},
+                          {ProviderAntigravity,84,0},{ProviderAntigravity,85,1},{ProviderAntigravity,94,1},{ProviderAntigravity,95,2}};
     for(size_t i=0;i<sizeof cases/sizeof *cases;i++){
-        s.provider=cases[i][0]?ProviderCodex:ProviderClaude;
+        s.provider=(Provider)cases[i][0];
         s.context=[[ContextUsage alloc] initWithUsed:@(cases[i][1]*4000) window:@400000];
         REQUIRE(contextLevel(s)==(int)cases[i][2]);
     }
     s.context=[[ContextUsage alloc] initWithUsed:nil window:@400000];
     REQUIRE(contextLevel(s)==0);
-    puts("PASS  Context colors • Claude yellow at 75% and red at 85%, Codex at 85% and 95%");
+    puts("PASS  Context colors • Claude yellow at 75% and red at 85%, Codex and Antigravity at 85% and 95%");
 }
 static void testBanners(void) {
     // A narrow provider header still shows what its sessions are doing.
@@ -1290,7 +1292,7 @@ static void testAntigravity(NSString *root) {
     REQUIRE([pending.waiting.firstObject.steps isEqual:@9]);
     Roster *same=readRosterAfter(root,pending);
     REQUIRE(!observeTransitions(pending,same,5010) && same.waiting.firstObject.since==5000);
-    REQUIRE(!sqlite3_exec(writer,"UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE',not_fully_idle=0 WHERE agent_name='pr-tests'",NULL,NULL,NULL));
+    REQUIRE(!sqlite3_exec(writer,"UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE',not_fully_idle=0",NULL,NULL,NULL));
     REQUIRE(sqlite3_close(writer)==SQLITE_OK);
     Roster *idle=readRosterAfter(root,same);
     REQUIRE(idle.count==1 && !idle.waiting.count && [idle.antigravity.firstObject.key isEqual:parent]);
@@ -1309,6 +1311,238 @@ static void testAntigravity(NSString *root) {
     exitTerminal(desktop,NO);reapTerminal(desktop);
     REQUIRE(!readRoster(root).count);
     puts("PASS  Antigravity • app lifetime, option, presence, workers, steps, WAL updates, alerts, exit and restart");
+}
+static void appendVarint(NSMutableData *d,uint64_t v) {
+    do {
+        uint8_t b=(uint8_t)(v&0x7f);
+        v>>=7;
+        if(v)b|=0x80;
+        [d appendBytes:&b length:1];
+    } while(v);
+}
+static void appendPbVarint(NSMutableData *d,uint32_t fn,uint64_t v) {
+    appendVarint(d,((uint64_t)fn<<3)|0);
+    appendVarint(d,v);
+}
+static void appendPbBytes(NSMutableData *d,uint32_t fn,NSData *payload) {
+    appendVarint(d,((uint64_t)fn<<3)|2);
+    appendVarint(d,payload.length);
+    [d appendData:payload];
+}
+static NSData *waitingStepBlob(uint32_t stepType,uint32_t stepStatus,uint32_t interactionTag) {
+    NSMutableData *step=[NSMutableData data];
+    if(stepType)appendPbVarint(step,1,stepType);
+    if(stepStatus)appendPbVarint(step,4,stepStatus);
+    if(interactionTag){
+        NSMutableData *inter=[NSMutableData data];
+        appendPbBytes(inter,interactionTag,[NSData data]);
+        appendPbBytes(step,56,inter);
+    }
+    NSMutableData *wrap=[NSMutableData data];
+    appendPbBytes(wrap,1,step);
+    appendPbVarint(wrap,2,1);
+    return wrap;
+}
+static NSString *hexBlob(NSData *d) {
+    NSMutableString *s=[NSMutableString stringWithCapacity:d.length*2];
+    const uint8_t *b=d.bytes;
+    for(NSUInteger i=0;i<d.length;i++)[s appendFormat:@"%02x",b[i]];
+    return s;
+}
+static void testAntigravityNuances(NSString *root) {
+    NSString *sub=[root stringByAppendingPathComponent:@"ag-nuances"];
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *app=[sub stringByAppendingPathComponent:@"Library/Application Support/Antigravity"];
+    NSString *dir=[sub stringByAppendingPathComponent:@".gemini/antigravity"];
+    NSString *presence=[dir stringByAppendingPathComponent:@"presence"];
+    NSString *brain=[dir stringByAppendingPathComponent:@"brain"];
+    for(NSString *folder in @[app,presence,brain])
+        REQUIRE([fm createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *exe=[sub stringByAppendingPathComponent:@"Antigravity"];
+    REQUIRE([fm copyItemAtPath:NSBundle.mainBundle.executablePath toPath:exe error:nil]);
+    TestTerminal desktop=launchTerminal(sub,exe);
+    NSString *singleton=[app stringByAppendingPathComponent:@"SingletonLock"];
+    NSString *target=[NSString stringWithFormat:@"host-%d",desktop.pid];
+    REQUIRE([fm createSymbolicLinkAtPath:singleton withDestinationPath:target error:nil]);
+    NSString *file=[dir stringByAppendingPathComponent:@"conversation_summaries.db"];
+    NSString *focused=NSUUID.UUID.UUIDString,*bgTask=NSUUID.UUID.UUIDString,*coord=NSUUID.UUID.UUIDString;
+    NSString *worker=NSUUID.UUID.UUIDString,*helper=NSUUID.UUID.UUIDString;
+    NSString *errored=NSUUID.UUID.UUIDString,*paused=NSUUID.UUID.UUIDString,*canceling=NSUUID.UUID.UUIDString;
+    NSString *archived=NSUUID.UUID.UUIDString,*internal=NSUUID.UUID.UUIDString;
+    // Only focused holds a presence lock. bgTask and coord are unfocused tabs.
+    int focusFD=open([presence stringByAppendingFormat:@"/%@.lock",focused].fileSystemRepresentation,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    int errFD=open([presence stringByAppendingFormat:@"/%@.lock",errored].fileSystemRepresentation,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    int pauseFD=open([presence stringByAppendingFormat:@"/%@.lock",paused].fileSystemRepresentation,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    int archFD=open([presence stringByAppendingFormat:@"/%@.lock",archived].fileSystemRepresentation,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    int intFD=open([presence stringByAppendingFormat:@"/%@.lock",internal].fileSystemRepresentation,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    int fds[]={focusFD,errFD,pauseFD,archFD,intFD};
+    for(size_t i=0;i<5;i++) REQUIRE(fds[i]>=0 && !flock(fds[i],LOCK_EX|LOCK_NB));
+
+    // Build real protobuf raw_summary blobs.
+    NSMutableData *askPb=[NSMutableData data];
+    appendPbBytes(askPb,8,waitingStepBlob(138,9,22)); // ASK_QUESTION
+    NSMutableData *bgPb=[NSMutableData data];
+    appendPbVarint(bgPb,21,1); // not_fully_idle
+    appendPbVarint(bgPb,29,2); // background_task_count = 2
+    NSMutableData *coordPb=[NSMutableData data];
+    appendPbVarint(coordPb,18,1); // has_active_children
+    appendPbVarint(coordPb,21,1); // not_fully_idle
+    appendPbVarint(coordPb,30,1); // has_running_subagents
+    NSMutableData *errPb=[NSMutableData data];
+    appendPbVarint(errPb,28,1); // EXECUTOR_TERMINATION_REASON_ERROR
+    NSMutableData *pausePb=[NSMutableData data];
+    appendPbVarint(pausePb,25,1); // interrupted = true
+    NSMutableData *archPb=[NSMutableData data];
+    NSMutableData *ann=[NSMutableData data];
+    appendPbVarint(ann,3,1); // archived = true
+    appendPbBytes(archPb,15,ann);
+    NSMutableData *intPb=[NSMutableData data];
+    appendPbVarint(intPb,22,23); // COMMIT_MESSAGE_GENERATION
+
+    sqlite3 *db=NULL;
+    REQUIRE(sqlite3_open(file.fileSystemRepresentation,&db)==SQLITE_OK);
+    NSString *sql=[NSString stringWithFormat:
+        @"PRAGMA journal_mode=WAL;"
+        "CREATE TABLE conversation_summaries(conversation_id,parent_conversation_id,workspace_uris,agent_name,"
+        "status,step_count,last_modified_time,not_fully_idle,killed,nesting_depth,last_user_input_time,raw_summary);"
+        "INSERT INTO conversation_summaries VALUES"
+        "('%@','','[\"file:///tmp/agent-display\"]','','CASCADE_RUN_STATUS_RUNNING',12,datetime('now'),1,0,0,datetime('now','-120 seconds'),X'%@'),"
+        "('%@','','[\"file:///tmp/lightning-web\"]','','CASCADE_RUN_STATUS_IDLE',419,datetime('now'),1,0,0,datetime('now','-60 seconds'),X'%@'),"
+        "('%@','','[\"file:///tmp/swarm-app\"]','','CASCADE_RUN_STATUS_IDLE',80,datetime('now'),1,0,0,datetime('now','-90 seconds'),X'%@'),"
+        "('%@','%@','[\"file:///Users/juan/.gemini/antigravity/worktrees/x/swarm-measurer-1\"]','measurer','CASCADE_RUN_STATUS_IDLE',20,datetime('now'),1,0,1,datetime('now'),X''),"
+        "('%@','%@','[\"file:///Users/juan/.gemini/antigravity/worktrees/x/swarm-helper-2\"]','sub-helper','CASCADE_RUN_STATUS_RUNNING',5,datetime('now'),1,0,2,datetime('now'),X''),"
+        "('%@','','[\"file:///tmp/broken-app\"]','','CASCADE_RUN_STATUS_IDLE',15,datetime('now'),0,0,0,datetime('now'),X'%@'),"
+        "('%@','','[\"file:///tmp/stopped-app\"]','','CASCADE_RUN_STATUS_IDLE',9,datetime('now'),0,0,0,datetime('now'),X'%@'),"
+        "('%@','','[\"file:///tmp/cancel-app\"]','','CASCADE_RUN_STATUS_CANCELING',7,datetime('now'),1,0,0,datetime('now'),X''),"
+        "('%@','','[\"file:///tmp/archived-app\"]','','CASCADE_RUN_STATUS_IDLE',3,datetime('now'),0,0,0,datetime('now'),X'%@'),"
+        "('%@','','[\"file:///tmp/commit-gen\"]','','CASCADE_RUN_STATUS_RUNNING',2,datetime('now'),1,0,0,datetime('now'),X'%@');",
+        focused,hexBlob(askPb),
+        bgTask,hexBlob(bgPb),
+        coord,hexBlob(coordPb),
+        worker,coord,
+        helper,worker,
+        errored,hexBlob(errPb),
+        paused,hexBlob(pausePb),
+        canceling,
+        archived,hexBlob(archPb),
+        internal,hexBlob(intPb)];
+    REQUIRE(sqlite3_exec(db,sql.UTF8String,NULL,NULL,NULL)==SQLITE_OK);
+
+    // Write transcript.jsonl for focused (older turn + today turn with Neon & Hydrogen) and helper.
+    NSDateFormatter *iso=[NSDateFormatter new];
+    iso.locale=[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    iso.timeZone=[NSTimeZone timeZoneWithAbbreviation:@"UTC"];
+    iso.dateFormat=@"yyyy-MM-dd'T'HH:mm:ss'Z'";
+    NSString *todayISO=[iso stringFromDate:NSDate.date];
+    NSString *oldISO=[iso stringFromDate:[NSDate dateWithTimeIntervalSinceNow:-2*86400]];
+    NSString *tpath=[[[brain stringByAppendingPathComponent:focused] stringByAppendingPathComponent:@".system_generated/logs"] stringByAppendingPathComponent:@"transcript.jsonl"];
+    REQUIRE([fm createDirectoryAtPath:tpath.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *transcript=[NSString stringWithFormat:
+        @"{\"created_at\":\"%@\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"step_index\":0,\"type\":\"USER_INPUT\"}\n"
+        "{\"cache_read_tokens\":0,\"created_at\":\"%@\",\"input_tokens\":100000,\"model\":\"gemini-4-hydrogen-high\",\"output_tokens\":20000,\"source\":\"MODEL\",\"status\":\"DONE\",\"step_index\":1,\"tool_calls\":[{\"name\":\"read_file\"},{\"name\":\"read_file\"}],\"type\":\"PLANNER_RESPONSE\"}\n"
+        "{\"created_at\":\"%@\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"step_index\":2,\"type\":\"USER_INPUT\"}\n"
+        "{\"cache_read_tokens\":100000,\"created_at\":\"%@\",\"input_tokens\":50000,\"model\":\"gemini-4-neon-high\",\"output_tokens\":10000,\"source\":\"MODEL\",\"status\":\"DONE\",\"step_index\":3,\"tool_calls\":[{\"name\":\"read_file\"}],\"type\":\"PLANNER_RESPONSE\"}\n"
+        "{\"cache_read_tokens\":150000,\"created_at\":\"%@\",\"input_tokens\":25000,\"model\":\"gemini-4-neon-high\",\"output_tokens\":10000,\"source\":\"MODEL\",\"status\":\"DONE\",\"step_index\":4,\"tool_calls\":[{\"name\":\"edit_file\"},{\"name\":\"run_command\"}],\"type\":\"PLANNER_RESPONSE\"}\n",
+        oldISO,oldISO,todayISO,todayISO,todayISO];
+    REQUIRE([transcript writeToFile:tpath atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    NSString *hpath=[[[brain stringByAppendingPathComponent:helper] stringByAppendingPathComponent:@".system_generated/logs"] stringByAppendingPathComponent:@"transcript.jsonl"];
+    REQUIRE([fm createDirectoryAtPath:hpath.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *htrans=[NSString stringWithFormat:
+        @"{\"created_at\":\"%@\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"step_index\":0,\"type\":\"USER_INPUT\"}\n"
+        "{\"cache_read_tokens\":10000,\"created_at\":\"%@\",\"input_tokens\":20000,\"model\":\"gemini-4-carbon-xhigh\",\"output_tokens\":5000,\"source\":\"MODEL\",\"status\":\"DONE\",\"step_index\":1,\"tool_calls\":[{\"name\":\"search_web\"}],\"type\":\"PLANNER_RESPONSE\"}\n",
+        todayISO,todayISO];
+    REQUIRE([htrans writeToFile:hpath atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+
+    NSString *cacheFile=[sub stringByAppendingPathComponent:@"cache/costs.cache"];
+    CostReader *reader=[[CostReader alloc] initWithCacheFile:cacheFile];
+    Roster *r=readDisplayRoster(sub,nil,YES,reader);
+    // Archived and internal commit-gen must be excluded -> 8 sessions remain.
+    REQUIRE(r.antigravity.count==8);
+    NSMutableDictionary<NSString *,Session *> *byKey=[NSMutableDictionary dictionary];
+    for(Session *s in r.antigravity)byKey[s.key]=s;
+    REQUIRE(!byKey[archived] && !byKey[internal]);
+
+    // 1) Waiting step from raw_summary overrides CASCADE_RUN_STATUS_RUNNING.
+    Session *sf=byKey[focused];
+    REQUIRE(sf.phase==Waiting && sf.need==AnswerQuestion && [sf.actionText isEqual:@"Answer question"]);
+    // Context: 150k + 25k = 175k / 1,000,000; tool calls since step 2 USER_INPUT = 1 + 2 = 3.
+    REQUIRE(sf.context && [sf.context.used isEqual:@175000] && [sf.context.window isEqual:@1000000]);
+    REQUIRE([sf.toolCalls isEqual:@3]);
+    // Cost: step1 Hydrogen (0.1*1.5 + 0.02*7.5 = 0.30, old day) +
+    //       step3 Neon (0.05*3 + 0.1*0.15 + 0.01*15 = 0.315, today) +
+    //       step4 Neon (0.025*3 + 0.15*0.15 + 0.01*15 = 0.2475, today)
+    //       total = 0.8625, today = 0.5625
+    REQUIRE(sf.cost && sf.cost.requests==3 && !sf.cost.partial);
+    REQUIRE(fabs(sf.cost.dollars-0.8625)<1e-6 && fabs(sf.cost.today-0.5625)<1e-6);
+
+    // 2) Unfocused background-task conversation stays visible!
+    Session *sb=byKey[bgTask];
+    REQUIRE(sb && sb.phase==Idle && sb.backgroundTasks==2 && [sb.activity isEqual:@"2 bg tasks"]);
+
+    // 3) Unfocused idle coordinator + idle depth-1 worker + running depth-2 helper all stay visible,
+    //    grouped together, with project inherited from coordinator (not raw worktree name).
+    Session *sc=byKey[coord],*sw=byKey[worker],*sh=byKey[helper];
+    REQUIRE(sc && sw && sh);
+    REQUIRE(sc.phase==Idle && sc.workers==2 && sc.activeWorkers==1);
+    REQUIRE(sw.subagent && [sw.project isEqual:@"Swarm App"] && [sw.label isEqual:@"Measurer"]);
+    REQUIRE(sh.subagent && sh.phase==Working && [sh.project isEqual:@"Swarm App"] && [sh.activity isEqual:@"Searching"]);
+    NSUInteger ic=[r.antigravity indexOfObject:sc],iw=[r.antigravity indexOfObject:sw],ih=[r.antigravity indexOfObject:sh];
+    REQUIRE(iw==ic+1 && ih==ic+2);
+    // Carbon cost: 0.02*4 + 0.01*0.2 + 0.005*20 = 0.182
+    REQUIRE(sh.cost && fabs(sh.cost.dollars-0.182)<1e-6 && fabs(sh.cost.today-0.182)<1e-6);
+
+    // 4) Error, Paused (interrupted), and Canceling states.
+    REQUIRE(byKey[errored].phase==Failed);
+    REQUIRE(byKey[paused].phase==Paused);
+    REQUIRE(byKey[canceling].phase==Working && [byKey[canceling].activity isEqual:@"Canceling"]);
+
+    // 5) Approval interaction (run_command / file_permission) and NOTIFY_USER waiting steps.
+    NSMutableData *permPb=[NSMutableData data];
+    appendPbBytes(permPb,8,waitingStepBlob(132,9,19)); // file_permission
+    NSString *permSQL=[NSString stringWithFormat:@"UPDATE conversation_summaries SET raw_summary=X'%@' WHERE conversation_id='%@'",hexBlob(permPb),focused];
+    REQUIRE(sqlite3_exec(db,permSQL.UTF8String,NULL,NULL,NULL)==SQLITE_OK);
+    Roster *rPerm=readDisplayRoster(sub,r,YES,reader);
+    Session *sf2=nil;for(Session *s in rPerm.antigravity)if([s.key isEqual:focused])sf2=s;
+    REQUIRE(sf2.phase==Waiting && sf2.need==ReviewApproval && [sf2.actionText isEqual:@"Approve or deny"]);
+
+    NSMutableData *notifyPb=[NSMutableData data];
+    appendPbBytes(notifyPb,8,waitingStepBlob(82,9,0)); // NOTIFY_USER (artifact review)
+    NSString *notifSQL=[NSString stringWithFormat:@"UPDATE conversation_summaries SET raw_summary=X'%@' WHERE conversation_id='%@'",hexBlob(notifyPb),focused];
+    REQUIRE(sqlite3_exec(db,notifSQL.UTF8String,NULL,NULL,NULL)==SQLITE_OK);
+    Roster *rNotif=readDisplayRoster(sub,rPerm,YES,reader);
+    sf2=nil;for(Session *s in rNotif.antigravity)if([s.key isEqual:focused])sf2=s;
+    REQUIRE(sf2.phase==Waiting && sf2.need==ReviewApproval);
+
+    // Clearing waiting_steps restores Working + live tool activity ("Running" from edit_file/run_command).
+    NSString *clearSQL=[NSString stringWithFormat:@"UPDATE conversation_summaries SET raw_summary=X'' WHERE conversation_id='%@'",focused];
+    REQUIRE(sqlite3_exec(db,clearSQL.UTF8String,NULL,NULL,NULL)==SQLITE_OK);
+    Roster *rWork=readDisplayRoster(sub,rNotif,YES,reader);
+    sf2=nil;for(Session *s in rWork.antigravity)if([s.key isEqual:focused])sf2=s;
+    REQUIRE(sf2.phase==Working && [sf2.activity isEqual:@"Running"]);
+
+    // Cost cache checkpoint restores Antigravity ledgers on restart without rereading transcripts.
+    CostReader *restarted=[[CostReader alloc] initWithCacheFile:cacheFile];
+    Roster *rCached=readDisplayRoster(sub,nil,YES,restarted);
+    REQUIRE(restarted.startupRestored==2 && restarted.startupBytes==0);
+    sf2=nil;for(Session *s in rCached.antigravity)if([s.key isEqual:focused])sf2=s;
+    REQUIRE(sf2.cost && fabs(sf2.cost.dollars-0.8625)<1e-6 && fabs(sf2.cost.today-0.5625)<1e-6);
+
+    // Idle Desktop app placeholder must NOT mark another provider's today total as partial.
+    Roster *mix=[Roster new];
+    Session *c=[Session new];c.provider=ProviderClaude;c.cost=[[SessionCost alloc] initWithDollars:2 child:0 requests:1 partial:NO today:2];
+    Session *ph=[Session new];ph.provider=ProviderAntigravity;ph.label=@"Antigravity";ph.tag=@"App";ph.phase=Open;
+    mix.claude=@[c];mix.antigravity=@[ph];
+    REQUIRE([todayCostText(mix) isEqual:@"$2.00"]);
+
+    // Render full Antigravity cards with tokens, tools, costs, workers and bg tasks.
+    CGImageRef board=drawBoard(rWork,NSDate.date.timeIntervalSince1970,15);
+    REQUIRE(board && [encodeFrame(board,YES) isEqual:referenceFrame(board)]);
+    CGImageRelease(board);
+
+    sqlite3_close(db);
+    for(size_t i=0;i<5;i++) close(fds[i]);
+    exitTerminal(desktop,NO);reapTerminal(desktop);
+    puts("PASS  Antigravity nuances • waiting steps, bg tasks, unfocused swarm, depth-2 workers, error/paused/canceling, tokens, tools and Gemini costs");
 }
 int main(int argc,const char **argv) {
     if(argc==5 && !strcmp(argv[1],"--test-window")) @autoreleasepool {
@@ -1336,6 +1570,7 @@ int main(int argc,const char **argv) {
         testTerminalExits(root);
         testResumedCodex(root);
         testAntigravity(root);
+        testAntigravityNuances(root);
         testContextLevels();
         testTodayHeader();
         testBanners();
