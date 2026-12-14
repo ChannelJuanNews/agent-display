@@ -442,6 +442,152 @@ static void testCosts(NSString *root){
     REQUIRE(!todayCostText(daily));
     puts("PASS  Today's cost • requests count toward their own local day, untimed requests only toward the total");
 }
+// Cross-check every warm result against an independent reader starting at zero.
+static CostReader *checkCostRestart(Roster *r,NSString *cache) {
+    CostReader *reader=[[CostReader alloc] initWithCacheFile:cache];
+    [reader update:r];
+    NSArray *sessions=[r.codex arrayByAddingObjectsFromArray:r.claude];
+    NSMutableArray *warm=[NSMutableArray array];
+    for(Session *s in sessions)[warm addObject:s.cost?:NSNull.null];
+    [[CostReader new] update:r];
+    for(NSUInteger i=0;i<sessions.count;i++){
+        SessionCost *c=[sessions[i] cost],*w=warm[i];
+        if(!c){REQUIRE([w isEqual:NSNull.null]);continue;}
+        REQUIRE(![w isEqual:NSNull.null] && c.requests==w.requests && c.partial==w.partial);
+        REQUIRE(fabs(c.dollars-w.dollars)<1e-9 && fabs(c.today-w.today)<1e-9);
+        REQUIRE(fabs(c.childDollars-w.childDollars)<1e-9);
+    }
+    return reader;
+}
+
+static void testCostRestart(NSString *root){
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *cache=[root stringByAppendingPathComponent:@"private/costs.cache"];
+    Session *cx=[Session new],*cl=[Session new];
+    cx.provider=ProviderCodex;cx.key=NSUUID.UUID.UUIDString;cx.model=@"gpt-6.3-astra";
+    cl.key=NSUUID.UUID.UUIDString;
+    Roster *r=[Roster new];r.codex=@[cx];r.claude=@[cl];
+    NSString *rollout=[root stringByAppendingFormat:@"/.codex/sessions/rollout-%@.jsonl",cx.key];
+    NSString *log=[root stringByAppendingFormat:@"/.claude/projects/-tmp-atlas-ios/%@.jsonl",cl.key];
+    NSString *subdir=[log.stringByDeletingPathExtension stringByAppendingPathComponent:@"subagents"];
+    REQUIRE([fm createDirectoryAtPath:subdir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *child=[subdir stringByAppendingPathComponent:@"worker.jsonl"];
+    NSString *now=[[NSISO8601DateFormatter new] stringFromDate:NSDate.date];
+    NSDictionary *(^dated)(NSDictionary *)=^NSDictionary *(NSDictionary *row){
+        NSMutableDictionary *m=[row mutableCopy];m[@"timestamp"]=now;return m;
+    };
+    NSString *secret=@"fixture-private-message-identifier";
+    NSDictionary *parent=dated(message(@"claude-fable-5-2",secret,@1000,@1000));
+    NSDictionary *worker=dated(message(@"claude-opus-5-5",@"child-reply",@1000,@1000));
+    save(log,parent);save(child,parent);append(child,worker);
+    save(rollout,@{@"type":@"turn_context",@"payload":@{@"model":cx.model,@"note":@"private-prompt-text"}});
+    NSDictionary *first=dated(bill(usage(5000,1000,0,1000),usage(5000,1000,0,1000)));
+    append(rollout,first);
+    cx.context=codexContext(root,cx.key,rollout);
+    cl.context=claudeContext(root,@{@"sessionId":cl.key,@"cwd":@"/tmp/atlas_ios"});
+    CostReader *cold=checkCostRestart(r,cache);
+    REQUIRE(cold.startupRestored==0 && cold.startupBytes>0 && cl.cost.requests==2);
+    struct stat before,after;
+    REQUIRE(!lstat(cache.fileSystemRepresentation,&before) && (before.st_mode&0777)==0600);
+    NSData *saved=[NSData dataWithContentsOfFile:cache];
+    for(NSString *value in @[cx.key,cl.key,secret,@"private-prompt-text",root,@"worker.jsonl"]){
+        NSData *needle=[value dataUsingEncoding:NSUTF8StringEncoding];
+        REQUIRE([saved rangeOfData:needle options:0 range:NSMakeRange(0,saved.length)].location==NSNotFound);
+    }
+    CostReader *warm=checkCostRestart(r,cache);
+    REQUIRE(warm.startupRestored==2 && warm.startupBytes==0);
+    REQUIRE(!stat(cache.fileSystemRepresentation,&after) && before.st_ino==after.st_ino);
+    // Newly appended records include a duplicate, a model change, a revised
+    // Claude response and a replay from a worker.
+    append(rollout,first);
+    append(rollout,@{@"type":@"turn_context",@"payload":@{@"model":@"gpt-6.2-sol"}});
+    append(rollout,dated(bill(usage(6000,1000,0,1200),usage(1000,0,0,200))));
+    append(log,dated(message(@"claude-fable-5-2",secret,@1000,@2000)));
+    append(child,worker);
+    CostReader *tail=checkCostRestart(r,cache);
+    REQUIRE(tail.startupRestored==2 && tail.startupBytes>0);
+    REQUIRE(cx.cost.requests==2 && cl.cost.requests==2 && fabs(cl.cost.dollars-.345)<1e-9);
+    append(rollout,dated(bill(usage(7000,1000,0,1400),usage(1000,0,0,200))));
+    REQUIRE(checkCostRestart(r,cache).startupRestored==2 && cx.cost.requests==3);
+    // A child response can later be replayed in the parent log.
+    append(log,worker);
+    checkCostRestart(r,cache);
+    REQUIRE(cl.cost.childDollars==0 && cl.cost.requests==2);
+    REQUIRE([fm removeItemAtPath:child error:nil]);
+    REQUIRE(checkCostRestart(r,cache).startupRestored==1);
+    save(log,worker);
+    REQUIRE(checkCostRestart(r,cache).startupRestored==1 && cl.cost.requests==1);
+    save(child,parent);
+    REQUIRE(checkCostRestart(r,cache).startupRestored==2 && cl.cost.requests==2);
+    REQUIRE([fm removeItemAtPath:child error:nil]);
+    REQUIRE(checkCostRestart(r,cache).startupRestored==1);
+    puts("PASS  Cost restart • warm skip, privacy, incremental usage, model changes, worker replay and log replacement");
+
+    NSData *event=[NSJSONSerialization dataWithJSONObject:dated(bill(usage(8000,1000,0,1600),usage(1000,0,0,200))) options:0 error:nil];
+    NSFileHandle *out=[NSFileHandle fileHandleForWritingAtPath:rollout];
+    [out seekToEndOfFile];[out writeData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    [out writeData:[event subdataWithRange:NSMakeRange(0,event.length/2)]];
+    REQUIRE(checkCostRestart(r,cache).startupRestored==2 && cx.cost.requests==3);
+    [out writeData:[event subdataWithRange:NSMakeRange(event.length/2,event.length-event.length/2)]];
+    [out closeFile];
+    CostReader *finished=checkCostRestart(r,cache);
+    REQUIRE(finished.startupRestored==2 && finished.startupBytes==event.length && cx.cost.requests==4);
+    append(rollout,@{@"type":@"turn_context",@"payload":@{@"model":@"unpriced-model"}});
+    append(rollout,dated(bill(usage(1000,0,0,100),usage(1000,0,0,100))));
+    REQUIRE(checkCostRestart(r,cache).startupRestored==2 && cx.cost.partial);
+    REQUIRE(checkCostRestart(r,cache).startupBytes==0 && cx.cost.partial);
+
+    // In-place growth can be a rewrite rather than a plain append.
+    out=[NSFileHandle fileHandleForWritingAtPath:log];
+    [out truncateFileAtOffset:0];
+    [out writeData:[NSJSONSerialization dataWithJSONObject:parent options:0 error:nil]];
+    [out closeFile];
+    append(log,dated(message(@"claude-opus-5-5",@"replacement",@2000,@2000)));
+    REQUIRE(checkCostRestart(r,cache).startupRestored==1 && cl.cost.requests==2);
+    out=[NSFileHandle fileHandleForWritingAtPath:log];
+    [out truncateFileAtOffset:0];[out closeFile];
+    REQUIRE(checkCostRestart(r,cache).startupRestored==1 && !cl.cost);
+    save(log,worker);
+    REQUIRE(checkCostRestart(r,cache).startupRestored==1 && cl.cost.requests==1);
+    NSMutableData *damaged=[NSMutableData dataWithContentsOfFile:cache];
+    ((uint8_t *)damaged.mutableBytes)[damaged.length/2]^=1;
+    REQUIRE([damaged writeToFile:cache atomically:NO] && !chmod(cache.fileSystemRepresentation,0600));
+    REQUIRE(checkCostRestart(r,cache).startupRestored==0);
+    REQUIRE(checkCostRestart(r,cache).startupRestored==2);
+    REQUIRE(!chmod(cache.fileSystemRepresentation,0644));
+    REQUIRE(checkCostRestart(r,cache).startupRestored==0);
+    REQUIRE(checkCostRestart(r,cache).startupRestored==2);
+    // No stale totals after a session closes, even if its log remains.
+    CostReader *closing=checkCostRestart(r,cache);
+    r.claude=@[];[closing update:r];
+    r.claude=@[cl];
+    CostReader *reopened=checkCostRestart(r,cache);
+    REQUIRE(reopened.startupRestored==1 && reopened.startupBytes>0);
+    [reopened update:[Roster new]];
+    REQUIRE(![fm fileExistsAtPath:cache]);
+    NSString *blocked=[root stringByAppendingPathComponent:@"not-a-directory"];
+    save(blocked,@{@"ok":@YES});
+    REQUIRE(checkCostRestart(r,[blocked stringByAppendingPathComponent:@"cache"]).startupRestored==0);
+    puts("PASS  Cost recovery • split records, partial totals, growth, truncation, corruption, permissions and closure");
+
+    // Without a turn_context, pricing starts from the registry model. Its
+    // change is significant even when the log itself has not been touched.
+    save(rollout,first);
+    NSMutableDictionary *earlier=[worker mutableCopy];
+    earlier[@"timestamp"]=@"2020-01-01T12:00:00Z";
+    save(log,earlier);
+    checkCostRestart(r,cache);
+    REQUIRE(checkCostRestart(r,cache).startupRestored==2 && cl.cost.today==0 && cl.cost.dollars>0);
+    cx.model=@"gpt-6.2-sol";
+    REQUIRE(checkCostRestart(r,cache).startupRestored==1);
+    REQUIRE(checkCostRestart(r,cache).startupRestored==2);
+    NSTimeZone *original=NSTimeZone.defaultTimeZone;
+    [NSTimeZone setDefaultTimeZone:[NSTimeZone timeZoneForSecondsFromGMT:original.secondsFromGMT==0?3600:0]];
+    REQUIRE(checkCostRestart(r,cache).startupRestored==0);
+    [NSTimeZone setDefaultTimeZone:original];
+    REQUIRE(checkCostRestart(r,cache).startupRestored==0);
+    puts("PASS  Cost cache rules • earlier days stay separate, model and time zone changes invalidate");
+}
 static NSArray *examples(BOOL codex,NSUInteger n) {
     NSMutableArray *agents=[NSMutableArray array];
     NSArray *names=@[@"Agent Display",@"Service API",@"Atlas iOS",@"Dashboard Web",@"PCB",@"P&L",@"Atlas Web",@"An unusually long session name that needs trimming"];
@@ -1015,7 +1161,7 @@ static void testAntigravity(NSString *root) {
     TestTerminal desktop=launchTerminal(root,exe);
     NSString *target=[NSString stringWithFormat:@"test-machine-%d",desktop.pid];
     REQUIRE([fm createSymbolicLinkAtPath:singleton withDestinationPath:target error:nil]);
-    REQUIRE(!readDisplayRoster(root,nil,NO).count);
+    REQUIRE(!readDisplayRoster(root,nil,NO,nil).count);
     Roster *first=readRoster(root);
     REQUIRE(first.antigravity.count==2 && first.count==2 && [first countFor:Working]==1);
     Session *lead=first.antigravity.firstObject,*child=first.antigravity.lastObject;
@@ -1073,6 +1219,7 @@ int main(int argc,const char **argv) {
         testWindowRestart(root);
         testMovedClaudeLog(root);
         testCosts(root);
+        testCostRestart(root);
         testSessions(root);
         testTerminalExits(root);
         testResumedCodex(root);

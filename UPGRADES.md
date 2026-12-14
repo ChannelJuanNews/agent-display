@@ -4,11 +4,20 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
-2. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-3. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+1. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
+2. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Resume token-cost calculations on restart
+
+The app saves a bounded, owner-only checkpoint of open-session cost data. After a restart it checks file identities, timestamps, sizes and boundary samples, then parses newly appended records. A bad checkpoint or changed log triggers a fresh calculation. Pricing and time zone changes invalidate old totals. Closed sessions still leave the daily total. Offline tools read the logs independently.
+
+In seven local trials, each cached process ran between two full scans on the same Mac. With three priced sessions and about 308 MB of logs, median first roster scan time fell from 537 ms to 27 ms. All 21 session readings matched an adjacent full scan, including daily and lifetime amounts, child costs and request counts. These timings cover the first scan, excluding app launch and USB initialization. The first uncached run still reads the history.
+
+All 30 local checks passed. The tests cover duplicate and revised replies, worker attribution, model changes, split writes, replacement, truncation, damaged caches, privacy, permissions, time zones and closing sessions. Core tests passed AddressSanitizer and UndefinedBehaviorSanitizer. The build-only target and preview passed and the reference PNGs were byte-identical.
+
+Local `main` advanced to the PR #15 merge and the merged branch was deleted locally and on GitHub.
 
 ### 2026-12-13 · Follow moved Claude session logs
 

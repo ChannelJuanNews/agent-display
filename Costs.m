@@ -1,4 +1,6 @@
 #import "Agents.h"
+#import "CacheIO.h"
+#import <CommonCrypto/CommonDigest.h>
 #import <fcntl.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -81,6 +83,15 @@ static const Rate prices[]={
 
 static NSDictionary *dict(id v){return [v isKindOfClass:NSDictionary.class]?v:nil;}
 static NSString *str(id v){return [v isKindOfClass:NSString.class]?v:nil;}
+static NSData *digest(const void *bytes,NSUInteger length){
+    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(bytes,(CC_LONG)length,hash);
+    return [NSData dataWithBytes:hash length:sizeof hash];
+}
+static NSString *opaqueKey(NSString *text){
+    NSData *data=[text dataUsingEncoding:NSUTF8StringEncoding];
+    return [digest(data.bytes,data.length) base64EncodedStringWithOptions:0];
+}
 static NSString *baseModel(NSString *model){
     if(!model.length || model.length>110)return nil;
     NSString *s=model.lowercaseString;
@@ -142,35 +153,50 @@ static long long today(void){
     return (long long)floor((double)(now+local.tm_gmtoff)/86400);
 }
 
-// Only numeric usage, request IDs and file cursors survive a scan.
+// A short fingerprint checks the old boundary on append, including partial
+// records. Never store samples of log text in the checkpoint.
+static NSData *logFingerprint(int fd,off_t size){
+    uint8_t bytes[8192];
+    size_t first=MIN(size,4096),last=MIN(size-(off_t)first,4096);
+    if(pread(fd,bytes,first,0)!=(ssize_t)first ||
+       pread(fd,bytes+first,last,size-last)!=(ssize_t)last)return nil;
+    return digest(bytes,first+last);
+}
+
 @interface LogCursor : NSObject
+@property NSString *fileKey;
 @property dev_t device;
 @property ino_t inode;
 @property off_t offset, size;
 @property struct timespec modified;
+@property NSData *fingerprint;
 @end
 @implementation LogCursor
 @end
 
 @interface Ledger : NSObject
-@property NSMutableDictionary<NSString *,LogCursor *> *files;
-@property NSMutableDictionary<NSString *,NSNumber *> *messages;
-@property NSMutableDictionary<NSNumber *,NSNumber *> *days;
+@property NSMutableArray<LogCursor *> *files;
+@property NSMutableDictionary<NSString *,NSArray<NSNumber *> *> *messages;
+@property NSMutableDictionary<NSString *,NSNumber *> *days;
 @property NSString *model;
 @property Usage previous;
 @property double usd,children;
 @property NSUInteger requests;
 @property BOOL partial;
+@property BOOL dirty,needsReplay;
 @end
 
 @implementation Ledger
 - (instancetype)init {
-    if((self=[super init])){_files=[NSMutableDictionary dictionary];_messages=[NSMutableDictionary dictionary];_days=[NSMutableDictionary dictionary];}
+    if((self=[super init])){_files=[NSMutableArray array];_messages=[NSMutableDictionary dictionary];_days=[NSMutableDictionary dictionary];}
     return self;
 }
 - (void)add:(double)usd on:(NSDictionary *)row {
     long long day=localDay(row);
-    if(day!=LLONG_MIN)self.days[@(day)]=@(self.days[@(day)].doubleValue+usd);
+    if(day!=LLONG_MIN){
+        NSString *key=@(day).stringValue;
+        self.days[key]=@(self.days[key].doubleValue+usd);
+    }
 }
 - (void)readCodex:(NSDictionary *)row {
     NSDictionary *event=dict(row[@"payload"]);
@@ -201,29 +227,33 @@ static long long today(void){
     self.usd+=usd;self.requests++;
     [self add:usd on:row];
 }
-- (void)readClaude:(NSDictionary *)row session:(NSString *)sid child:(BOOL)child {
+- (void)readClaude:(NSDictionary *)row session:(NSString *)sid source:(NSUInteger)source {
     if(![row[@"type"] isEqual:@"assistant"] || [row[@"isApiErrorMessage"] isEqual:@YES])return;
     if(row[@"sessionId"] && ![sid isEqual:row[@"sessionId"]])return;
     NSDictionary *msg=dict(row[@"message"]),*u=dict(msg[@"usage"]);
     if(!u || [msg[@"model"] isEqual:@"<synthetic>"])return;
     NSString *key=str(msg[@"id"])?:str(row[@"requestId"]);
     if(!key.length || key.length>256){self.partial=YES;return;}
+    key=opaqueKey(key);
     // Claude splits one API reply into several assistant entries and can
     // replay the same message in a child log. Charge it only once.
-    NSNumber *prior=self.messages[key];
+    NSArray<NSNumber *> *prior=self.messages[key];
     Usage usage={number(u[@"input_tokens"]),number(u[@"cache_read_input_tokens"]?:@0),
                  number(u[@"cache_creation_input_tokens"]?:@0),number(u[@"output_tokens"])};
     long long hour=number(dict(u[@"cache_creation"])[@"ephemeral_1h_input_tokens"]?:@0);
     if(empty(usage))return;
     double usd=price(baseModel(str(msg[@"model"])),usage,hour,NO);
     if(usd<0){self.partial=YES;return;}
-    if(prior && usd<=prior.doubleValue)return;
-    self.messages[key]=@(usd);
+    // A worker reply can later appear in the parent log. Rebuild that one
+    // session in normal file order to preserve the day and worker attribution.
+    if(prior && source<prior.lastObject.unsignedIntegerValue){self.needsReplay=YES;return;}
+    if(prior && usd<=prior.firstObject.doubleValue)return;
+    self.messages[key]=@[@(usd),@(source)];
     if(!prior)self.requests++;
-    double change=usd-prior.doubleValue;
+    double change=usd-prior.firstObject.doubleValue;
     self.usd+=change;
     [self add:change on:row];
-    if(child)self.children+=change;
+    if(source)self.children+=change;
 }
 @end
 
@@ -232,16 +262,19 @@ static NSArray<NSString *> *logFiles(Session *s){
     if(!main.length)return @[];
     if(s.codex)return @[main];
     NSString *dir=[main.stringByDeletingPathExtension stringByAppendingPathComponent:@"subagents"];
-    NSMutableArray *paths=[NSMutableArray arrayWithObject:main];
+    NSMutableArray *paths=[NSMutableArray array];
     NSFileManager *fm=NSFileManager.defaultManager;
     struct stat st;
-    if(lstat(dir.fileSystemRepresentation,&st) || !S_ISDIR(st.st_mode) || st.st_uid!=getuid())return paths;
+    if(lstat(dir.fileSystemRepresentation,&st) || !S_ISDIR(st.st_mode) || st.st_uid!=getuid())return @[main];
     NSString *root=[dir.stringByResolvingSymlinksInPath stringByAppendingString:@"/"];
     for(NSString *name in [fm enumeratorAtPath:dir]){
         if(![name.pathExtension isEqual:@"jsonl"])continue;
         NSString *file=[dir stringByAppendingPathComponent:name];
         if([file.stringByResolvingSymlinksInPath hasPrefix:root])[paths addObject:file];
     }
+    // The parent always comes first. Keep worker precedence stable on relaunch.
+    [paths sortUsingSelector:@selector(compare:)];
+    [paths insertObject:main atIndex:0];
     return paths;
 }
 
@@ -252,14 +285,113 @@ static BOOL replaced(LogCursor *c,const struct stat *st){
     return c && (st->st_dev!=c.device || st->st_ino!=c.inode || st->st_size<c.size ||
         (st->st_size==c.size && !sameTime(st->st_mtimespec,c.modified)));
 }
-static BOOL readLog(Ledger *book,Session *s,NSString *path,BOOL child){
-    LogCursor *cursor=book.files[path];
+
+// One bounded, checksummed plist for the currently open sessions. Its keys are
+// digests, never paths or raw session/message IDs. Resolve files only from the
+// current roster, so a corrupt cache cannot supply a path to open.
+static const NSUInteger maxCacheBytes=16*1024*1024;
+static const NSUInteger rateCount=sizeof(prices)/sizeof(*prices);
+static NSString *cacheRules(NSString *zone) {
+    // Bump the format when changing the accounting rules. Table edits and
+    // timezone changes invalidate the cached dollar amounts automatically.
+    NSMutableString *rules=[NSMutableString stringWithFormat:@"1/%@",zone];
+    for(NSUInteger i=0;i<rateCount;i++){
+        Rate p=prices[i];
+        [rules appendFormat:@"|%@/%.17g/%.17g/%.17g/%.17g/%.17g",p.model,p.input,p.read,p.write,p.extendedWrite,p.output];
+    }
+    return opaqueKey(rules);
+}
+static NSDictionary *readCheckpoints(NSString *file,NSString *rules) {
+    NSData *data=readPrivateCache(file,maxCacheBytes);
+    if(data.length<=CC_SHA256_DIGEST_LENGTH)return nil;
+    NSUInteger n=data.length-CC_SHA256_DIGEST_LENGTH;
+    if(memcmp(digest(data.bytes,n).bytes,(const uint8_t *)data.bytes+n,CC_SHA256_DIGEST_LENGTH))return nil;
+    NSData *payload=[data subdataWithRange:NSMakeRange(0,n)];
+    NSDictionary *root=dict([NSPropertyListSerialization propertyListWithData:payload options:NSPropertyListImmutable format:NULL error:nil]);
+    return [rules isEqual:root[@"rules"]]?dict(root[@"sessions"]):nil;
+}
+static NSDictionary *checkpoint(Ledger *book) {
+    NSMutableArray *files=[NSMutableArray array];
+    for(LogCursor *c in book.files){
+        if(!c.fingerprint)return nil;
+        [files addObject:@[@(c.device),@(c.inode),@(c.offset),@(c.size),
+                           @(c.modified.tv_sec),@(c.modified.tv_nsec),c.fingerprint,c.fileKey]];
+    }
+    NSUInteger model=0;
+    for(NSUInteger i=0;i<rateCount;i++)if([prices[i].model isEqual:book.model])model=i+1;
+    Usage u=book.previous;
+    return @{@"files":files,@"messages":book.messages,@"days":book.days,@"model":@(model),
+             @"previous":@[@(u.input),@(u.read),@(u.write),@(u.output)],@"usd":@(book.usd),
+             @"children":@(book.children),@"requests":@(book.requests),@"partial":@(book.partial)};
+}
+static BOOL saveCheckpoints(NSString *file,NSString *rules,NSDictionary<NSString *,Ledger *> *books){
+    NSMutableDictionary *entries=[NSMutableDictionary dictionary];
+    for(NSString *key in books){
+        NSDictionary *entry=checkpoint(books[key]);
+        if(entry)entries[key]=entry;
+    }
+    if(!entries.count)return writePrivateCache(file,nil,maxCacheBytes);
+    NSData *data=[NSPropertyListSerialization dataWithPropertyList:@{@"rules":rules,@"sessions":entries}
+        format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    if(!data)return NO;
+    if(data.length>maxCacheBytes-CC_SHA256_DIGEST_LENGTH)return writePrivateCache(file,nil,maxCacheBytes);
+    NSMutableData *result=[data mutableCopy];
+    [result appendData:digest(data.bytes,data.length)];
+    return writePrivateCache(file,result,maxCacheBytes);
+}
+static BOOL dollars(id n) {
+    return [n isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)n)!=CFBooleanGetTypeID() &&
+           isfinite([n doubleValue]) && [n doubleValue]>=0;
+}
+static Ledger *restore(NSDictionary *entry,NSArray<NSString *> *paths,BOOL codex) {
+    NSDictionary *messages=dict(entry[@"messages"]),*days=dict(entry[@"days"]);
+    NSArray *files=entry[@"files"],*u=entry[@"previous"];
+    long long model=number(entry[@"model"]),requests=number(entry[@"requests"]);
+    if(![files isKindOfClass:NSArray.class] || !files.count || files.count>paths.count ||
+       !days || !messages || model<0 || (NSUInteger)model>rateCount ||
+       requests<0 || (codex?messages.count!=0:messages.count!=(NSUInteger)requests) ||
+       ![u isKindOfClass:NSArray.class] || u.count!=4 || !dollars(entry[@"usd"]) || !dollars(entry[@"children"]) ||
+       ![entry[@"partial"] isKindOfClass:NSNumber.class])return nil;
+    Ledger *book=[Ledger new];
+    book.previous=(Usage){number(u[0]),number(u[1]),number(u[2]),number(u[3])};
+    if(!valid(book.previous))return nil;
+    for(NSString *key in days)if(![key isEqual:@(key.longLongValue).stringValue] || !dollars(days[key]))return nil;
+    for(NSString *key in messages){
+        NSArray *pair=messages[key];
+        if(key.length!=44 || ![pair isKindOfClass:NSArray.class] || pair.count!=2 ||
+           !dollars(pair[0]) || (NSUInteger)number(pair[1])>=files.count)return nil;
+    }
+    for(NSArray *v in files) {
+        if(![v isKindOfClass:NSArray.class] || v.count!=8 || !str(v[7]) || ![v[6] isKindOfClass:NSData.class] ||
+           [v[6] length]!=CC_SHA256_DIGEST_LENGTH)return nil;
+        for(int i=0;i<6;i++)if(number(v[i])<0)return nil;
+        LogCursor *cursor=[LogCursor new];
+        cursor.device=[v[0] intValue];cursor.inode=[v[1] unsignedLongLongValue];
+        cursor.offset=number(v[2]);cursor.size=number(v[3]);
+        if(cursor.offset>cursor.size || number(v[5])>=1000000000)return nil;
+        cursor.modified=(struct timespec){number(v[4]),number(v[5])};
+        cursor.fingerprint=v[6];cursor.fileKey=v[7];
+        [book.files addObject:cursor];
+    }
+    book.model=model?prices[model-1].model:nil;
+    book.days=[days mutableCopy];book.messages=[messages mutableCopy];
+    book.usd=[entry[@"usd"] doubleValue];book.children=[entry[@"children"] doubleValue];
+    book.requests=(NSUInteger)requests;book.partial=[entry[@"partial"] boolValue];
+    return book;
+}
+
+static BOOL readLog(Ledger *book,Session *s,NSString *path,NSUInteger source,BOOL restoring,uint64_t *bytes){
+    LogCursor *cursor=source<book.files.count?book.files[source]:nil;
+    NSString *fileKey=opaqueKey(path);
+    if(cursor && ![cursor.fileKey isEqual:fileKey])return NO;
     struct stat st;
     int fd=open(path.fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
     if(fd<0)return NO;
     if(fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_uid!=getuid() || replaced(cursor,&st)){
         close(fd);return NO;
     }
+    if(cursor && (restoring || cursor.size!=st.st_size) && cursor.fingerprint &&
+       ![cursor.fingerprint isEqual:logFingerprint(fd,cursor.size)]){close(fd);return NO;}
     if(cursor && cursor.size==st.st_size){close(fd);return YES;}
     FILE *stream=fdopen(fd,"r");
     if(!stream){close(fd);return NO;}
@@ -273,6 +405,7 @@ static BOOL readLog(Ledger *book,Session *s,NSString *path,BOOL child){
     while(pos<st.st_size){
         ssize_t n=getline(&line,&capacity,stream);
         if(n<=0 || pos+n>st.st_size)break;
+        *bytes+=n;
         size_t prefix=MIN((size_t)n,1024);
         BOOL candidate=s.codex?(strnstr(line,"\"token_count\"",prefix) || strnstr(line,"\"turn_context\"",prefix)):
                                      strnstr(line,"\"assistant\"",prefix)!=NULL;
@@ -285,60 +418,108 @@ static BOOL readLog(Ledger *book,Session *s,NSString *path,BOOL child){
                 if(!obj && !complete)break;
                 if(!obj)book.partial=YES;
                 else if(s.codex)[book readCodex:obj];
-                else [book readClaude:obj session:s.key child:child];
+                else [book readClaude:obj session:s.key source:source];
+                if(book.needsReplay)break;
             }
         }else if(!complete)break;
         pos+=n;
     }
-    BOOL good=!ferror(stream);
+    BOOL good=!ferror(stream) && !book.needsReplay;
+    cursor.fingerprint=logFingerprint(fd,st.st_size);
     free(line);fclose(stream);
     if(!good)return NO;
     cursor.device=st.st_dev;cursor.inode=st.st_ino;cursor.size=st.st_size;
     cursor.modified=st.st_mtimespec;cursor.offset=pos;
-    book.files[path]=cursor;
+    cursor.fileKey=fileKey;
+    if(source==book.files.count)[book.files addObject:cursor];
+    book.dirty=YES;
     return YES;
 }
 
-static SessionCost *estimate(Session *s,NSMutableDictionary<NSString *,Ledger *> *books){
-    NSArray *paths=logFiles(s);
-    NSString *key=paths.firstObject;
-    if(!key)return nil;
-    Ledger *book=books[key];
-    // Rebuild on a rotation or rewrite instead of adding a replaced log twice.
-    for(NSString *path in book.files){
-        struct stat st;
-        if(![paths containsObject:path] || lstat(path.fileSystemRepresentation,&st) || replaced(book.files[path],&st)){
-            book=nil;break;
-        }
+// An invalid cursor invalidates the whole session, including child deduplication.
+// Retry immediately from byte zero so a replacement never flashes a stale total.
+static BOOL readFiles(Ledger *book,Session *s,NSArray<NSString *> *paths,BOOL restoring,uint64_t *bytes){
+    if(book.files.count>paths.count)return NO;
+    for(NSUInteger i=0;i<paths.count;i++){
+        if(!readLog(book,s,paths[i],i,restoring,bytes))return NO;
     }
-    if(!book){
-        book=[Ledger new];
-        book.model=baseModel(s.model);
-        books[key]=book;
-    }
-    for(NSString *path in paths){
-        if(!readLog(book,s,path,![key isEqual:path])){
-            [books removeObjectForKey:key];
-            return nil;
-        }
-    }
-    if(!book.requests)return nil;
-    return [[SessionCost alloc] initWithDollars:book.usd child:book.children
-                                     requests:book.requests partial:book.partial today:book.days[@(today())].doubleValue];
+    return YES;
 }
 
-void updateTokenCosts(Roster *r){
-    static NSMutableDictionary *books;
-    @synchronized(Ledger.class){
-        if(!books)books=[NSMutableDictionary dictionary];
-        NSMutableSet *closed=[NSMutableSet setWithArray:books.allKeys];
-        for(NSArray *sessions in @[r.codex?:@[],r.claude?:@[]]){
-            for(Session *s in sessions){
-                if(!s.context.sourceFile.length)continue;
-                [closed removeObject:s.context.sourceFile];
-                s.cost=estimate(s,books);
-            }
+@implementation CostReader {
+    NSString *cacheFile,*rules,*zone;
+    NSMutableDictionary<NSString *,Ledger *> *books;
+    BOOL dirty;
+    double nextSave;
+}
+- (instancetype)initWithCacheFile:(NSString *)path {
+    if((self=[super init]))cacheFile=[path copy];
+    return self;
+}
+- (void)update:(Roster *)roster {
+    BOOL first=!books;
+    NSDictionary *saved=nil;
+    NSString *currentZone=NSTimeZone.defaultTimeZone.name;
+    if(first || ![currentZone isEqual:zone]){
+        zone=currentZone;
+        books=[NSMutableDictionary dictionary];
+        if(cacheFile){
+            rules=cacheRules(zone);
+            if(first)saved=readCheckpoints(cacheFile,rules);
+            else {dirty=YES;nextSave=0;}
         }
-        [books removeObjectsForKeys:closed.allObjects];
+    }
+    uint64_t bytes=0;
+    NSMutableSet *closed=[NSMutableSet setWithArray:books.allKeys];
+    for(NSArray *group in @[roster.codex?:@[],roster.claude?:@[]]){
+        for(Session *s in group){
+            s.cost=nil;
+            NSArray<NSString *> *paths=logFiles(s);
+            NSString *main=paths.firstObject;
+            if(!main)continue;
+            // The registry model determines pricing until the first turn_context.
+            NSString *key=opaqueKey([NSString stringWithFormat:@"%ld/%@/%@/%@",(long)s.provider,s.key,s.model?:@"",main]);
+            [closed removeObject:key];
+            Ledger *book=books[key];
+            BOOL restoring=NO;
+            if(!book && saved[key]){
+                book=restore(dict(saved[key]),paths,s.codex);
+                restoring=book!=nil;
+            }
+            if(!book || !readFiles(book,s,paths,restoring,&bytes)){
+                book=[Ledger new];
+                book.model=baseModel(s.model);
+                if(!readFiles(book,s,paths,NO,&bytes)){
+                    [books removeObjectForKey:key];
+                    dirty=YES;
+                    continue;
+                }
+            }else if(restoring)_startupRestored++;
+            books[key]=book;
+            dirty|=book.dirty;book.dirty=NO;
+            if(book.requests)s.cost=[[SessionCost alloc] initWithDollars:book.usd child:book.children
+                requests:book.requests partial:book.partial today:book.days[@(today()).stringValue].doubleValue];
+        }
+    }
+    [books removeObjectsForKeys:closed.allObjects];
+    if(first)_startupBytes=bytes;
+    if(!cacheFile)return;
+    BOOL removed=closed.count || (first && saved.count>_startupRestored);
+    dirty|=removed;
+    // Save on the first cold read and on close. Batch ordinary growth so the
+    // per-second scanner does not rewrite a large Claude ledger every second.
+    double now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9;
+    if(dirty && (removed || now>=nextSave)){
+        if(saveCheckpoints(cacheFile,rules,books))dirty=NO;
+        nextSave=now+30;
+    }
+}
+@end
+
+void updateTokenCosts(Roster *r){
+    static CostReader *reader;
+    @synchronized(CostReader.class){
+        if(!reader)reader=[CostReader new];
+        [reader update:r];
     }
 }

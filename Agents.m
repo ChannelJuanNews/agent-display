@@ -666,19 +666,19 @@ static NSArray *readAntigravity(NSString *home,Roster *previous,Roster *next) {
     return @[app];
 }
 
-Roster *readDisplayRoster(NSString *home,Roster *previous,BOOL includeAntigravity) {
+Roster *readDisplayRoster(NSString *home,Roster *previous,BOOL includeAntigravity,CostReader *costs) {
     Roster *r=[Roster new];
     NSMutableArray *issues=[NSMutableArray array];
     r.codex=readCodex(home,issues,previous,r);
     r.claude=readClaude(home,issues);
     r.antigravity=includeAntigravity?readAntigravity(home,previous,r):@[];
     r.warning=[issues componentsJoinedByString:@" · "];
-    updateTokenCosts(r);
+    if(costs)[costs update:r];else updateTokenCosts(r);
     return r;
 }
 
 Roster *readRosterAfter(NSString *home,Roster *previous) {
-    return readDisplayRoster(home,previous,YES);
+    return readDisplayRoster(home,previous,YES,nil);
 }
 
 Roster *readRoster(NSString *home) {

@@ -49,7 +49,7 @@ NSString *providerName(Provider provider);
 Roster *readRoster(NSString *home);
 // Carry terminal identities across scans while a shared writer is still alive.
 Roster *readRosterAfter(NSString *home, Roster *previous);
-Roster *readDisplayRoster(NSString *home,Roster *previous,BOOL includeAntigravity);
+Roster *readDisplayRoster(NSString *home,Roster *previous,BOOL includeAntigravity,CostReader *costs);
 NSString *phaseName(Phase p);
 NSString *elapsedTime(NSTimeInterval start, NSTimeInterval now);
 BOOL observeTransitions(Roster *previous,Roster *next,NSTimeInterval now);
