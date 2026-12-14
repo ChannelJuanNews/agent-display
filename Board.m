@@ -1,5 +1,6 @@
 #import "Board.h"
 #import <CoreText/CoreText.h>
+#import <Accelerate/Accelerate.h>
 #import <ImageIO/ImageIO.h>
 #import <math.h>
 
@@ -560,8 +561,21 @@ NSData *encodeFrame(CGImageRef img,BOOL portrait) {
     CGImageRef out=img;
     if(portrait){
         CGContextRef c=bitmap(H,W);
-        CGContextTranslateCTM(c,H,0);CGContextRotateCTM(c,M_PI_2);
-        CGContextDrawImage(c,CGRectMake(0,0,W,H),img);
+        // A board from drawBoard is copied pixel for pixel, a quarter turn
+        // counterclockwise. Any other image takes the general drawing path.
+        CFDataRef pixels=NULL;
+        if(CGImageGetWidth(img)==(size_t)W && CGImageGetHeight(img)==(size_t)H && CGImageGetBitsPerPixel(img)==32 &&
+           CGImageGetBitmapInfo(img)==CGBitmapContextGetBitmapInfo(c))
+            pixels=CGDataProviderCopyData(CGImageGetDataProvider(img));
+        vImage_Buffer from={(void *)(pixels?CFDataGetBytePtr(pixels):NULL),H,W,CGImageGetBytesPerRow(img)};
+        vImage_Buffer to={CGBitmapContextGetData(c),W,H,CGBitmapContextGetBytesPerRow(c)};
+        const uint8_t black[4]={0};
+        if(!pixels || (size_t)CFDataGetLength(pixels)<from.rowBytes*H ||
+           vImageRotate90_ARGB8888(&from,&to,kRotate90DegreesCounterClockwise,black,kvImageNoFlags)!=kvImageNoError){
+            CGContextTranslateCTM(c,H,0);CGContextRotateCTM(c,M_PI_2);
+            CGContextDrawImage(c,CGRectMake(0,0,W,H),img);
+        }
+        if(pixels)CFRelease(pixels);
         out=CGBitmapContextCreateImage(c);CGContextRelease(c);
     }
     NSMutableData *data=[NSMutableData data];
