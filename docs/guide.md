@@ -19,6 +19,8 @@ Open **Agent Display.app** to run the local Claude and Codex dashboard on the LI
 
 The app samples this Mac about once per second. Active animation targets 15 fps and slows when no one is working or waiting. Up to twelve sessions fit at once. Larger lists rotate every eight seconds.
 
+The header shows each provider's session count and what those sessions are doing, such as **2 working**. When a provider's section is narrow, its name is dropped and its icon stays, so the state still fits.
+
 ### When an agent needs you
 
 The yellow **Needs you** banner shows the provider, session name, terminal or thread ID, and what to do. Look for **Answer question**, **Approve or deny**, or a prompt to check the session. The highlighted card shows how long the request has been waiting. Answer in the original session. The banner clears when the request clears, and the normal turn timer returns. If several agents need you, the banner cycles through them every four seconds, including agents on other pages.

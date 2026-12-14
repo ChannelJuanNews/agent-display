@@ -4,19 +4,26 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Reliability: every frame is redrawn and re-encoded at 15 fps.** Drawing the board takes about 9% of a core and the JPEG encode about 8%. Skip the encode and USB send when the board image is unchanged, or slow down when only small animations change.
-2. **Readability: a narrow provider header drops its working count.** With two Codex cards and one working Claude card, the Claude header shows "Claude 1" with no "1 working". Shorten the label (for example "1 active") or give the count priority over spacing.
-3. **Reliability: the first scan streams every open session's full cost history.** After a launch, the first `readRoster` reads hundreds of MB of logs on the scanner queue before the board shows costs. Consider reading the newest data first, or reporting costs as partial until the backfill finishes.
-4. **Readability: bar colors rarely warn before compaction.** The bar turns yellow at 85% and red at 95% of the window, but Claude Code auto-compacts at about 92% of its window. Consider thresholds based on the compaction point. This is a design decision, so ask first.
-5. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing (for example, before its first write), `claudeContext` lists every folder under `~/.claude/projects` on each scan. Cache the miss for a few seconds or until the directory changes.
-6. **Developer experience: `./test.sh` is slow on a busy Mac.** It took about 95 seconds under heavy load. Find the slowest groups and print per-group timings so regressions are visible.
-7. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
-8. **Features: daily cost summary.** Add a menu item showing today's estimated cost across open sessions. It's local and read-only, built from the existing cost tallies.
-9. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
-10. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-11. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+1. **Reliability: every frame is redrawn and re-encoded at 15 fps.** Drawing the board takes about 9% of a core and the JPEG encode about 8%. Skipping the encode and USB send for unchanged frames would help most, but it could let the panel fall back to its own screen if it expects steady frames. That needs a hardware test, so ask before shipping. Lower-risk first step: measure how often consecutive frames are identical.
+2. **Reliability: the first scan streams every open session's full cost history.** After a launch, the first `readRoster` reads hundreds of MB of logs on the scanner queue before the board shows costs. Consider reading the newest data first, or reporting costs as partial until the backfill finishes.
+3. **Readability: bar colors rarely warn before compaction.** The bar turns yellow at 85% and red at 95% of the window, but Claude Code auto-compacts at about 92% of its window. Consider thresholds based on the compaction point. This is a design decision, so ask first.
+4. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing (for example, before its first write), `claudeContext` lists every folder under `~/.claude/projects` on each scan. Cache the miss for a few seconds or until the directory changes.
+5. **Developer experience: `./test.sh` is slow on a busy Mac.** It took about 95 seconds under heavy load. Find the slowest groups and print per-group timings so regressions are visible.
+6. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
+7. **Features: daily cost summary.** Add a menu item showing today's estimated cost across open sessions. It's local and read-only, built from the existing cost tallies.
+8. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
+9. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
+10. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Keep the state count in a narrow header
+
+With two Codex cards and one Claude card, the Claude part of the header is about 315 px wide. It showed only "Claude 1", because the provider name and count used the space and any section under 424 px skipped the state counts, so a working session didn't show as working. `headerGroup` now checks whether the first state count fits, using the same rule as its drawing loop (a label may shrink to 84%). If it doesn't fit, it drops the provider name and keeps the icon, the count and the state, for example "✱ 1 · 1 working". If even that doesn't fit, the header stays as before. Wide headers are unchanged.
+
+- **Files:** `Board.m`, `Tests.m`, `docs/guide.md`, `UPGRADES.md`
+- **Verified:** A new check in the banner tests renders the header for one working and one idle Claude session next to two working Codex sessions, and requires them to differ. It failed before the change (both read "Claude 1") and passes after. A before/after render of the same header shows "Claude 1" becoming "✱ 1 · 1 working". `./docs/screenshots.sh` output is byte-identical, so the wide examples didn't change. `./test.sh` passes all 18 groups, `./build.sh` has no warnings, and `./preview.sh` renders. With the panel connected, the relaunched app reached `Live` with no faults; an approval banner covered the header during the capture.
+- **Also logged:** PR #5 (window-table hold on `main`) merged.
 
 ### 2026-12-13 · Count Codex tool calls incrementally
 

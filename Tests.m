@@ -313,6 +313,13 @@ static NSData *banner(Roster *roster,double now,NSString *example) {
     return data;
 }
 static void testBanners(void) {
+    // A narrow provider header still shows what its sessions are doing.
+    Roster *narrow=[Roster new];narrow.codex=examples(YES,2);narrow.claude=examples(NO,1);
+    for(Session *s in narrow.codex){s.phase=Working;s.need=NoInput;}
+    Session *lone=narrow.claude.firstObject;lone.need=NoInput;
+    lone.phase=Working;NSData *busy=banner(narrow,1797129032,@"build/narrow-header.png");
+    lone.phase=Idle;NSData *rest=banner(narrow,1797129032,nil);
+    REQUIRE(![busy isEqual:rest]);
     Roster *r=[Roster new];r.codex=examples(YES,3);r.claude=examples(NO,3);
     double now=1797129032;
     Session *first=r.codex[1],*second=r.claude[2];
