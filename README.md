@@ -27,7 +27,9 @@ To reduce CPU use, choose **Lower frame rate** in the menu bar. This switches ac
 
 **Est. today** under the clock shows the estimated token cost since local midnight across open sessions, including other pages. Closing a session removes its share. A `+` means the total is partial. A dash means no estimate is available.
 
-Codex and Claude cards show a project name, a short thread or terminal ID, the current state and its duration. The context bar turns yellow at 85% and red at 95%, or at 75% and 85% for Claude so it warns before Claude Code auto-compacts. **Tool calls** counts actions in the current or most recent turn. **API est.** estimates the session's token cost in USD using the rates in [Costs.m](Costs.m). Your actual bill can differ.
+Codex and Claude cards show a project name, a short thread or terminal ID, the current state and its duration. The context bar turns yellow at 85% and red at 95%, or at 75% and 85% for Claude so it warns before Claude Code auto-compacts. If Claude temporarily clears its model limits, the display [remembers the last known windows](docs/guide.md#reading-the-token-display) for up to an hour across restarts.
+
+**Tool calls** counts actions in the current or most recent turn. **API est.** estimates the session's token cost in USD using the rates in [Costs.m](Costs.m). Your actual bill can differ.
 
 **Closing a terminal clears its card** on the next successful scan, typically within a second. Idle terminals stay visible. If you resume a Codex thread from another client such as your phone, its card can return when a new turn starts on this Mac. See [session detection](docs/guide.md#session-detection) for details and limits.
 

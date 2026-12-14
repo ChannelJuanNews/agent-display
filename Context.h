@@ -12,3 +12,5 @@
 
 ContextUsage *codexContext(NSString *home, NSString *sessionID, NSString *rollout);
 ContextUsage *claudeContext(NSString *home, NSDictionary *registry);
+// Only the app scanner persists Claude's working limits. Readers stay read-only.
+void refreshClaudeWindowCache(NSString *home);

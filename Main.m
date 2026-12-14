@@ -268,6 +268,7 @@ static int copyFrame(NSString *dest){
     Roster *previous=roster;
     BOOL hideAntigravity=self.hideAntigravity;
     dispatch_async(self.scanner,^{@autoreleasepool{
+        refreshClaudeWindowCache(NSHomeDirectory());
         Roster *next=readDisplayRoster(NSHomeDirectory(),previous,!hideAntigravity);
         if(![self.monitor refresh:next.codex] && !next.warning.length)next.warning=@"Codex alerts offline";
         dispatch_async(self.worker,^{

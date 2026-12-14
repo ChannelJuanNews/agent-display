@@ -59,7 +59,9 @@ Antigravity cards show **Steps** and the parent project or number of active work
 The display checks for new data once per second. Counts change when an agent writes a new usage record and can drop after compaction. A dash means a reading is unavailable. These counts describe the current context, independent of cumulative billing and subscription limits.
 
 - **Codex** uses the latest `last_token_usage.total_tokens` and `model_context_window` from the active thread's rollout. The denominator is the usable size Codex reports for that thread. After a compaction boundary it waits for a fresh count.
-- **Claude Code** adds the last request's input, cache-read and cache-creation tokens, following the [Claude Code status line definition](https://code.claude.com/docs/en/statusline#context-window-fields). A newer compaction record takes precedence with its `postTokens` count. The window comes from explicit size metadata when available, then the per-model working window Claude Code caches in `~/.claude.json` (400,000 tokens for the 1M families at the time of writing), otherwise the [recognized model's default or extended variant](https://code.claude.com/docs/en/model-config#extended-context). An explicit `[1m]` model keeps the 1M window. If Claude Code empties that table, the display keeps the last full one for up to an hour, because the table has been seen to empty for a few minutes and then refill. That model capacity can exceed the auto-compact threshold. Private gateway limits or overrides absent from the logs may differ.
+- **Claude Code** adds the last request's input, cache-read and cache-creation tokens, following the [Claude Code status line definition](https://code.claude.com/docs/en/statusline#context-window-fields). A newer compaction record takes precedence with its `postTokens` count. An explicit size or `[1m]` request takes priority. Otherwise the display checks the working window for that model in `~/.claude.json` before using the [model default](https://code.claude.com/docs/en/model-config#extended-context). For example, a model with a 1M capacity may have a 400,000-token working window.
+
+If Claude temporarily empties its window table, Agent Display keeps the last known limits for up to one hour, including across restarts. The hour starts at the modification time of the first empty configuration the app sees. Later empty rewrites and restarts do not extend it. Fresh values take effect on the next scan. Deleting the configuration clears the saved limits. If the app has never seen a valid table or the cache is unavailable at launch, it uses the usual model defaults until the table returns.
 
 ### Session detection
 
@@ -84,6 +86,8 @@ Matching is inferred because Codex doesn't put a terminal process ID in the writ
 The short activity labels use recent event categories and may lag the underlying task. The clock shows the local time on this Mac. The timer shows how long the current state or turn has lasted.
 
 ### Data and privacy
+
+The running app saves Claude model IDs, positive token limits and the start of any temporary fallback in `~/Library/Caches/com.juan.agent-display/claude-windows-v1.json`. Only your account can read the file. The cache contains no session paths, prompts, usage history or account data. If the cache cannot be written, the in-memory fallback still works until the app quits. The preview and inventory utilities only read the cache.
 
 Cloud-only agents, closed conversations, background helpers and unregistered processes are outside this view. The local schemas may change in a future release of either CLI. The display shows session labels, project folder names and identifiers. Keep those in mind when sharing a screenshot.
 
