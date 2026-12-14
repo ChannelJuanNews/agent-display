@@ -19,6 +19,8 @@ open "./Agent Display.app"
 
 Look for the terminal icon in the menu bar. Choose **Open sessions** to check the roster. Start Codex or Claude Code on the same Mac and its card should appear on the next scan. You can use either provider on its own.
 
+To reduce CPU use, choose **Lower frame rate** in the menu bar. This switches active animations from 15 to 10 fps. Agent Display remembers the setting and still checks sessions about once a second.
+
 **Trying it without a screen?** Run `./preview.sh` and open `build/board.png` for a snapshot of your local sessions. For fictional examples that read no session data, run `./docs/screenshots.sh`.
 
 ## Reading the display

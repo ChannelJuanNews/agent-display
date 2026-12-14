@@ -11,13 +11,14 @@ Open **Agent Display.app** to run the local Claude and Codex dashboard on the LI
 - **Show tool calls** toggles the number of calls in each agent's current or last turn. Requests for input stay visible either way.
 - **Chime when input is needed** plays a single sound when a request appears or changes kind. It starts off. The app remembers your selection.
 - **Pause updates** freezes the last frame and releases the USB connection. Resume to refresh the display.
-- **Reduce motion** keeps the status checks and slows the display to about one frame per second.
+- **Reduce motion** slows the display to about one frame per second at either frame rate. Turn it off to resume the selected frame rate.
+- **Lower frame rate** draws active animations at 10 fps to reduce CPU use. It starts off and the app remembers your choice across launches. Turn it off to return to 15 fps.
 - **Reconnect screen** reopens the panel. The app also retries after unplugging the panel or waking the Mac.
 - **Quit Agent Display** releases the USB device and ends the app. The panel may retain the last visible image until it loses power.
 
 ## Dashboard
 
-The app samples this Mac about once per second. Active animation targets 15 fps and slows when no one is working or waiting. Up to twelve sessions fit at once. Larger lists rotate every eight seconds.
+At either frame rate, the app checks for sessions and input requests about once a second. Animation slows when no one is working or waiting. Up to twelve sessions fit at once. Larger lists rotate every eight seconds.
 
 The header shows each provider's session count and what those sessions are doing, such as **2 working**. When a provider's section is narrow, its name is dropped and its icon stays, so the state still fits.
 
@@ -108,7 +109,7 @@ The original five-round review uses private captures. Its input data and generat
 | `./test.sh` | Check cost estimates, tool counts, input alerts, context, compaction, normal exits, forced kills, layouts and native menus. The optional review check runs when its HTML and Node.js are available. |
 | `"./Agent Display.app/Contents/MacOS/AgentDisplay" --status` | Read the most recent status snapshot from the running app. |
 
-The status command reports the app version, process ID, timestamp, connection state and session counts. Check that `scans` increases as sessions refresh and `acknowledged` increases as the panel accepts frames. A growing `faults` count indicates repeated USB failures. The `warning` field reports unavailable data sources. A stale timestamp can mean the app is paused, asleep or no longer running.
+The status command reports the app version, process ID, timestamp, connection state and session counts. The `animationFPS` field gives the target for active animation (15 or 10). Check that `scans` increases as sessions refresh and `acknowledged` increases as the panel accepts frames. A growing `faults` count indicates repeated USB failures. The `warning` field reports unavailable data sources. A stale timestamp can mean the app is paused, asleep or no longer running.
 
 ## USB protocol
 
