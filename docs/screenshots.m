@@ -6,7 +6,7 @@ static const NSTimeInterval start=1797094200;
 static Session *example(BOOL codex,NSString *label,NSString *tag,Phase phase,
                         int elapsed,int tokens,int calls,double cost) {
     Session *s=[Session new];
-    s.codex=codex;
+    s.provider=codex?ProviderCodex:ProviderClaude;
     s.label=label;
     s.key=s.tag=tag;
     s.phase=phase;
@@ -55,6 +55,17 @@ int main(int argc,const char **argv) {
         ios.since=start-122;
         ios.need=NoInput;
         ios.toolCalls=@8;
+        Session *lead=[Session new],*worker=[Session new];
+        lead.provider=worker.provider=ProviderAntigravity;
+        lead.label=worker.project=@"Atlas Web";
+        lead.key=lead.tag=@"68AC";lead.steps=@124;lead.workers=lead.activeWorkers=1;
+        lead.phase=Idle;lead.since=start-94;
+        worker.label=@"Accessibility";worker.subagent=YES;
+        worker.key=worker.tag=@"45EF";worker.steps=@38;
+        worker.phase=Working;worker.since=start-89;
+        r.antigravity=@[lead,worker];
+        screenshot(r,0,@"docs/images/antigravity.png");
+        r.antigravity=@[];
         r.codex=[r.codex arrayByAddingObjectsFromArray:@[
             example(YES,@"Search",@"CD52",Working,840,225130,32,4.05),
             example(YES,@"Gateway",@"A310",Idle,187,91343,9,.64),

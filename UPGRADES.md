@@ -13,6 +13,14 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Done
 
+### 2026-12-13 · Show Antigravity Desktop and its workers
+
+The **Show Antigravity** menu option starts on and remembers its state. A purple section appears while the desktop app runs. Open projects show active worker counts, and attached workers get separate cards with their project, step count and state. A parent can be idle while a worker is busy. Antigravity contributes no dollar estimate because the local index lacks reliable token usage. The clock shows a partial estimate when other providers have priced usage.
+
+The scanner checks the main process, held conversation locks and selected summary fields. Tests cover startup, an idle index without SQLite sidecars, live updates, killed and historical workers, waiting states, reattachment to a new app process and the saved toggle. A full local run passed 25 checks. The core suite passed AddressSanitizer and UndefinedBehaviorSanitizer. Twenty layouts with up to 26 sessions matched the reference USB rotation. The two-provider examples stayed byte-identical to the daily-cost update.
+
+The locally signed build was verified with Antigravity Desktop 2.40.0. The panel showed the main session and three workers alongside both existing providers. Changes in working state and step counts reached the panel with zero USB faults. The first restart encountered macOS error -600 after the previous app exited. A fresh background launch succeeded. The repository uses only fictional session images.
+
 ### 2026-12-13 · Show today's estimated cost on the panel
 
 **Est. today** shares the clock column with the time. The menu and the display use the same daily total across open sessions. Each card keeps its lifetime estimate. Missing prices mark the total with a plus sign. A dash means no session has a priced reading.

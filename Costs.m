@@ -11,7 +11,7 @@ static NSString *amountText(double usd,BOOL partial) {
 NSString *todayCostText(Roster *roster) {
     double total=0;
     BOOL priced=NO,partial=NO;
-    for (NSArray *group in @[roster.codex?:@[],roster.claude?:@[]]) {
+    for (NSArray *group in roster.groups) {
         for (Session *s in group) {
             SessionCost *cost=s.cost;
             if (!cost) {partial=YES;continue;}

@@ -4,7 +4,8 @@
 #import <ImageIO/ImageIO.h>
 #import <math.h>
 
-static const int W=1920,H=480,white=0xF5F8FF,muted=0x9DAFC8,mint=0x50EEB9,peach=0xFF986D;
+static const int W=1920,H=480,white=0xF5F8FF,muted=0x9DAFC8,mint=0x50EEB9,peach=0xFF986D,lilac=0xC2AAFF;
+static int providerColor(Provider p){return p==ProviderCodex?0x66DEFF:p==ProviderAntigravity?lilac:peach;}
 static CGContextRef ctx;
 static void color(int rgb) {CGContextSetRGBFillColor(ctx,(rgb>>16)/255.,((rgb>>8)&255)/255.,(rgb&255)/255.,1);}
 static void box(int x,int y,int w,int h,int rgb){color(rgb);CGContextFillRect(ctx,CGRectMake(x,y,w,h));}
@@ -132,9 +133,9 @@ static void bot(int x,int y,Session *s,int frame) {
     CGContextSaveGState(ctx);CGContextTranslateCTM(ctx,x,y);
     uint32_t id=identity(s);
     BOOL active=s.phase==Working,alert=s.phase==Waiting||s.phase==Failed;
-    int c=alert?statusColor(s.phase):s.codex?0x56DCFF:peach;
-    int highlight=s.codex?0xC7F7FF:0xFFD2A4;
-    int shade=s.codex?0x288EB8:0xD56043;
+    int c=alert?statusColor(s.phase):s.codex?0x56DCFF:s.antigravity?lilac:peach;
+    int highlight=s.codex?0xC7F7FF:s.antigravity?0xF1E8FF:0xFFD2A4;
+    int shade=s.codex?0x288EB8:s.antigravity?0x805DDA:0xD56043;
     if(alert)shade=s.phase==Waiting?0xD68B29:0xC3484B;
     int phase=(int)((id>>6)%397u)+frame;
     double t=phase/15.,pace=active?6.5+(id%9)*0.22:1.9+(id%7)*0.16;
@@ -147,7 +148,25 @@ static void bot(int x,int y,Session *s,int frame) {
     int step=active?round(3*sin(t*pace)):0;
     box(10+lift,61,64-2*lift,4,0x2B3C52);
     box(18+lift,61,48-2*lift,2,0x38516A);
-    if(s.codex){
+    if(s.antigravity){
+        // Hovering drone with two independent jets and a luminous visor.
+        for(int i=0;i<2;i++){
+            int jet=19+i*37;
+            box(jet-3,z+42,15,7,shade);
+            box(jet,z+49,9,4,highlight);
+            box(jet+2,z+53,5,3+(int)round((active?4:2)*(1+sin(t*11+i))),c);
+        }
+        box(16,z+7,52,37,c);box(10,z+13,64,26,c);
+        box(21,z+7,42,5,highlight);box(21,z+41,42,4,shade);
+        box(15,z+17,54,17,eyes);box(20,z+14,44,23,eyes);
+        for(int i=0;i<2;i++){
+            int wing=i?74:0;
+            box(wing,z+20,10,14,shade);box(wing+2,z+18,6,8,c);
+            box(25+dx+i*26,z+23,8,blink?2:9,highlight);
+            if(!blink)box(27+dx+i*26,z+20,4,3,highlight);
+        }
+        box(37,z+39,10,3,0x61EED9);
+    }else if(s.codex){
         box(19,46+z,11,12+step,shade);box(54,46+z,11,12-step,shade);
         box(15,54+step+z,16,5,c);box(53,54-step+z,16,5,c);
         box(12,z+6,60,42,c);box(6,z+12,72,30,c);box(0,z+19,84,17,c);
@@ -188,8 +207,14 @@ static void bot(int x,int y,Session *s,int frame) {
     if(alert)text(@"!",102,z+49,48,36,c,CODE,0);
     CGContextRestoreGState(ctx);
 }
-static void mark(BOOL codex,int x,int y,int accent) {
-    if(codex) {
+static void mark(Provider provider,int x,int y,int accent) {
+    if(provider==ProviderAntigravity){
+        for(int i=0;i<6;i++){
+            box(x+17-i*3,y-18+i*6,9,8,accent);
+            box(x+19+i*3,y-18+i*6,9,8,accent);
+        }
+        box(x+20,y+3,5,16,0x7EE5DF);box(x+15,y+8,15,5,0x7EE5DF);
+    }else if(provider==ProviderCodex) {
         text(@">_",x,y+13,38,59,accent,CODE,0);
     } else {
         CGContextSaveGState(ctx);CGContextTranslateCTM(ctx,x+22,y);
@@ -264,6 +289,20 @@ static void detailLine(Session *s,int left,int end,int base,int bg,BOOL big) {
     BOOL waiting=s.phase==Waiting;
     int width=end-left;
     int label=mix(bg,white,.71),amount=s.cost?0xADF2D6:muted;
+    if(s.antigravity){
+        if(waiting){
+            box(left,base-(big?26:19),width,big?35:25,statusColor(Waiting));
+            text(s.actionText,(left+end)/2,base,big?20:17,width-10,0x2B210D,B,1);
+        }else if(s.steps){
+            NSString *key=s.workers?@"Workers":s.subagent?@"Project":@"Role";
+            NSString *value=s.workers?[NSString stringWithFormat:@"%lu/%lu active",s.activeWorkers,s.workers]:
+                            s.subagent?s.project?:@"Local":@"Main agent";
+            int gap=ceil(measured(key,big?21:18,M))+10;
+            text(key,left,base,big?21:18,gap-10,label,M,0);
+            text(value,end,base,big?23:20,width-gap,lilac,B,2);
+        }
+        return;
+    }
     NSString *usd=s.cost.amount?:@"—";
     if(hideTools && !waiting){
         text(@"Est. API cost",left,base,big?23:19,width/2,label,M,0);
@@ -311,6 +350,14 @@ int contextLevel(Session *s) {
     return percent>=critical?2:percent>=warn?1:0;
 }
 static void contextLine(Session *s,int left,int end,int base,int bg,BOOL big) {
+    if(s.antigravity){
+        if(s.steps){
+            text(@"Steps",left,base,big?24:20,85,muted,B,0);
+            text(s.steps.stringValue,end,base,big?29:24,end-left-92,lilac,B,2);
+        }else text(s.activity,(left+end)/2,base,big?22:18,end-left,muted,M,1);
+        box(left,base+(big?14:9),end-left,2,mix(bg,lilac,.30));
+        return;
+    }
     ContextUsage *c=s.context;
     BOOL known=c.used && c.window.integerValue>0;
     double fraction=known?MIN(1.,c.used.doubleValue/c.window.doubleValue):0.;
@@ -364,7 +411,7 @@ static void largeAgent(Session *s,int x,int width,int bg,int frame,double now) {
     BOOL working=s.phase==Working,alert=s.phase==Waiting||s.phase==Failed;
     int seed=(int)(identity(s)%137);
     double t=(frame+seed)/15.;
-    int color1=s.codex?0x55D7FA:peach;
+    int color1=s.codex?0x55D7FA:providerColor(s.provider);
     if (alert)color1=a;
     // A low intensity pool of light behind each animated character.
     double pulse=0.5-0.5*cos(t*4.7);
@@ -408,14 +455,14 @@ static void largeAgent(Session *s,int x,int width,int bg,int frame,double now) {
     }
     title(s.label,mid,274,46,width-48,1);
     NSString *idText=s.identifier;
-    if(s.activity.length && !alert)idText=[NSString stringWithFormat:@"%@ · %@",s.activity,s.tag];
+    if(s.activity.length && !alert && !s.antigravity)idText=[NSString stringWithFormat:@"%@ · %@",s.activity,s.tag];
     text(idText,mid,309,26,width-44,muted,CODE,1);
     statusLine(s,x,width,420,bg,frame,now,YES);
 }
-static void group(NSArray<Session *> *agents,BOOL isCodex,int x,int width,int cols,int page,double now,int frame) {
-    int bg=isCodex?0x0C1D30:0x101725;
+static void group(NSArray<Session *> *agents,Provider provider,int x,int width,int cols,int page,double now,int frame) {
+    int bg=provider==ProviderCodex?0x0C1D30:provider==ProviderAntigravity?0x16152A:0x101725;
     box(x,0,width,H,bg);
-    box(x,79,width,3,isCodex?0x276A84:0x844D3E);
+    box(x,79,width,3,provider==ProviderCodex?0x276A84:provider==ProviderAntigravity?0x7962A8:0x844D3E);
     if (!agents.count) {
         text(width<350?@"None open":@"No open sessions",x+width/2,287,35,width-42,muted,M,1);return;
     }
@@ -451,49 +498,53 @@ static void group(NSArray<Session *> *agents,BOOL isCodex,int x,int width,int co
         CGContextScaleCTM(ctx,.68,.68);
         bot(0,0,s,frame);
         CGContextRestoreGState(ctx);
-        NSString *badge=s.activity.length&&w>330&&!alert?s.activity:s.tag;
+        NSString *badge=s.antigravity && w>=390?s.identifier:s.activity.length&&w>330&&!alert?s.activity:s.tag;
         text(badge,left+w-16,top+45,w<320?22:26,w-(px-left)-140,s.activity.length?a:muted,CODE,2);
         title(s.label,px,top+90,w<320?31:33,w-2*(px-left),0);
         statusLine(s,left,w,mid+61,panel,frame,now,NO);
     }
 }
-static void headerGroup(NSArray<Session *> *agents,BOOL codex,int left,int right) {
-    int accent=codex?0x66DEFF:peach;
+static void headerGroup(NSArray<Session *> *agents,Provider provider,int left,int right,BOOL dense) {
+    int accent=providerColor(provider);
     int width=right-left;
-    int countX=left+(codex?242:260);
+    int nameX=left+(dense?72:88),nameSize=dense?36:46;
+    NSString *name=providerName(provider);
+    int countX=dense?nameX+(int)ceil(measured(name,nameSize,B))+12:left+(provider==ProviderCodex?242:260);
     NSString *num=[NSString stringWithFormat:@"%lu",agents.count];
-    int numWidth=ceil(measured(num,39,CODE));
+    int numSize=dense?34:39,gap=dense?20:40,stateSize=dense?25:30;
+    int numWidth=ceil(measured(num,numSize,CODE));
     NSUInteger counters[7]={0};
     for(Session *s in agents)counters[s.phase]++;
     const Phase order[]={Waiting,Failed,Working,Shell,Idle,Paused,Open};
     NSArray *verbs=@[@"open",@"idle",@"shell",@"working",@"waiting",@"failed",@"paused"];
     int firstLen=0;
     for(int i=0;i<7 && !firstLen;i++)if(counters[order[i]])
-        firstLen=(int)ceil(measured([NSString stringWithFormat:@"%lu %@",counters[order[i]],verbs[order[i]]],30,M));
+        firstLen=(int)ceil(measured([NSString stringWithFormat:@"%lu %@",counters[order[i]],verbs[order[i]]],stateSize,M));
     // A narrow group drops the provider name, keeping its mark and color,
     // when that is what it takes to show what its sessions are doing.
     // Same test as the loop below: a label may shrink to 84% of its width.
     BOOL (^fits)(int)=^BOOL(int x){return firstLen && right-x-17>=firstLen*.84;};
-    BOOL compact=width<424 && !fits(countX+numWidth+40) && fits(left+88+numWidth+40);
-    if(compact)countX=left+88;
-    mark(codex,left+28,40,accent);
-    if(!compact)text(codex?@"Codex":@"Claude",left+88,55,46,157,white,B,0);
-    text(num,countX,54,39,66,accent,CODE,0);
-    int start=countX+numWidth+40;
+    BOOL compact=(dense || width<424) && !fits(countX+numWidth+gap) && fits(nameX+numWidth+gap);
+    if(compact)countX=nameX;
+    mark(provider,left+(dense?16:28),40,accent);
+    if(!compact)text(name,nameX,dense?52:55,nameSize,dense?countX-nameX-10:157,white,B,0);
+    text(num,countX,dense?52:54,numSize,66,accent,CODE,0);
+    int start=countX+numWidth+gap;
     if((width<424 && !fits(start))||!agents.count)return;
     int x=start;
     for(int i=0;i<7;i++){
         Phase phase=order[i];
         if(!counters[phase])continue;
         NSString *summary=[NSString stringWithFormat:@"%lu %@",counters[phase],verbs[phase]];
-        int len=(int)ceil(measured(summary,30,M));
+        int len=(int)ceil(measured(summary,stateSize,M));
         if(x>start){
-            if(x+len+51>right)break;
-            dot(x+16,41,3,0x60738E);x+=32;
+            int space=dense?24:32;
+            if(x+len+space+19>right)break;
+            dot(x+space/2,41,3,0x60738E);x+=space;
         }
         int remaining=right-x-17;
         if(remaining<len*.84)break;
-        text(summary,x,51,30,remaining,statusColor(phase),M,0);
+        text(summary,x,dense?49:51,stateSize,remaining,statusColor(phase),M,0);
         x+=len;
     }
 }
@@ -502,17 +553,18 @@ static void headerGroup(NSArray<Session *> *agents,BOOL codex,int left,int right
 static void requestHeader(NSArray<Session *> *requests,double now,int right) {
     NSUInteger n=requests.count,index=((NSUInteger)(now/4))%n;
     Session *s=requests[index];
-    int gold=statusColor(Waiting),dark=0x2B210D,accent=s.codex?0x66DEFF:peach;
+    int gold=statusColor(Waiting),dark=0x2B210D,accent=providerColor(s.provider);
     box(0,0,right,79,0x2D271B);
     box(0,0,326,79,gold);
     dot(45,39,23,dark);
     text(@"!",45,53,39,28,gold,B,1);
     NSString *count=n==1?@"Needs you":[NSString stringWithFormat:@"%lu need you",n];
     text(count,84,54,43,225,dark,B,0);
-    mark(s.codex,349,40,accent);
-    text(s.codex?@"Codex":@"Claude",411,54,40,148,accent,B,0);
-    box(576,18,2,43,0x786441);
-    title(s.label,602,54,43,464,0);
+    mark(s.provider,349,40,accent);
+    int divider=s.antigravity?650:576;
+    text(providerName(s.provider),411,54,40,divider-428,accent,B,0);
+    box(divider,18,2,43,0x786441);
+    title(s.label,divider+26,54,43,1040-divider,0);
     text(s.identifier,1312,51,29,226,0xF7E6C2,CODE,2);
     box(1336,18,2,43,0x786441);
     text(s.actionText,1497,52,34,285,gold,B,1);
@@ -562,9 +614,22 @@ static void header(Roster *r,double now,int split,int page,int pages) {
         left-=ceil(measured(total,32,M))+53;
     }
     box(left,22,2,36,0x334254);
+    if(r.antigravity.count){
+        int groups=1+(r.codex.count>0)+(r.claude.count>0);
+        // Reserve a little more width for the longer Antigravity name.
+        int span=(left-64)/groups,x=0;
+        for(NSArray<Session *> *agents in r.groups){
+            if(!agents.count)continue;
+            if(x)box(x-1,16,2,48,0x334254);
+            int end=agents.firstObject.antigravity?left:x+span;
+            headerGroup(agents,agents.firstObject.provider,x,end,YES);
+            x=end;
+        }
+        return;
+    }
     int boundary=MIN(left-332,MAX(332,split));
-    headerGroup(r.codex,YES,0,boundary);
-    headerGroup(r.claude,NO,boundary,left);
+    headerGroup(r.codex,ProviderCodex,0,boundary,NO);
+    headerGroup(r.claude,ProviderClaude,boundary,left,NO);
     box(boundary-1,16,2,48,0x334254);
 }
 static CGContextRef bitmap(int w,int h) {
@@ -576,19 +641,35 @@ CGImageRef drawBoard(Roster *r,NSTimeInterval now,NSUInteger frame) {
     hideTools=r.hideTools;
     ctx=bitmap(W,H);
     CGContextTranslateCTM(ctx,0,H);CGContextScaleCTM(ctx,1,-1);
-    int nc=MAX(1,(int)(r.codex.count+1)/2),na=MAX(1,(int)(r.claude.count+1)/2);
-    if (MAX(1,r.codex.count)+MAX(1,r.claude.count)<=6) {
-        nc=MAX(1,(int)r.codex.count);na=MAX(1,(int)r.claude.count);
+    // Keep the original two lanes when Antigravity is absent. With a third
+    // provider, use every available column for sessions instead of empty lanes.
+    NSArray<NSArray<Session *> *> *groups=r.groups;
+    Provider providers[]={ProviderCodex,ProviderClaude,ProviderAntigravity};
+    int cols[3],total=0,limit=r.count<=12?7:6;
+    for(int i=0;i<3;i++){
+        cols[i]=MAX((int)groups[i].count,r.antigravity.count || i==2?0:1);
+        total+=cols[i];
     }
-    int maxColumns=r.count<=12?7:6;
-    while(nc+na>maxColumns){if(nc>na)nc--;else na--;}
+    if(total>6){
+        total=0;
+        for(int i=0;i<3;i++){cols[i]=(cols[i]+1)/2;total+=cols[i];}
+    }
+    while(total>limit){
+        int largest=0;
+        for(int i=1;i<3;i++)if(cols[i]>=cols[largest])largest=i;
+        cols[largest]--;total--;
+    }
     int page=(int)(frame/120);
-    int split=W*nc/(nc+na);
-    group(r.codex,YES,0,split,nc,page,now,(int)frame);
-    group(r.claude,NO,split,W-split,na,page,now,(int)frame);
-    box(split-2,0,4,H,0x334453);
-    int pages=MAX((int)(r.codex.count+nc*2-1)/(nc*2),(int)(r.claude.count+na*2-1)/(na*2));
-    header(r,now,split,page,pages);
+    int pages=1,start=0;
+    for(int i=0;i<3;i++){
+        if(!cols[i])continue;
+        int x=W*start/total;
+        start+=cols[i];
+        group(groups[i],providers[i],x,W*start/total-x,cols[i],page,now,(int)frame);
+        if(x)box(x-2,0,4,H,0x334453);
+        pages=MAX(pages,(int)(groups[i].count+cols[i]*2-1)/(cols[i]*2));
+    }
+    header(r,now,W*cols[0]/total,page,pages);
     CGImageRef im=CGBitmapContextCreateImage(ctx);CGContextRelease(ctx);ctx=NULL;
     return im;
 }

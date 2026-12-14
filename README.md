@@ -1,6 +1,6 @@
 # Agent Display
 
-See which **Codex** and **Claude Code** sessions are working, which are idle, and which need an answer. Agent Display runs in the macOS menu bar and draws a live dashboard on a **LIAN LI 8.8″ USB screen**.
+See which **Codex**, **Claude Code** and **Antigravity Desktop** sessions are working, which are idle, and which need an answer. Agent Display runs in the macOS menu bar and draws a live dashboard on a **LIAN LI 8.8″ USB screen**.
 
 [![Four sessions in motion. The iOS client requests approval, then resumes work.](docs/images/activity.gif)](docs/images/overview.png)
 
@@ -17,7 +17,7 @@ Connect one LIAN LI 8.8″ panel with USB ID `1CBE:A088`. From the repository ro
 open "./Agent Display.app"
 ```
 
-Look for the terminal icon in the menu bar. Choose **Open sessions** to check the roster. Start Codex or Claude Code on the same Mac and its card should appear on the next scan. You can use either provider on its own.
+Look for the terminal icon in the menu bar. Choose **Open sessions** to check the roster. Start Codex, Claude Code or Antigravity Desktop on the same Mac and its card should appear on the next scan.
 
 To reduce CPU use, choose **Lower frame rate** in the menu bar. This switches active animations from 15 to 10 fps. Agent Display remembers the setting and still checks sessions about once a second.
 
@@ -27,15 +27,23 @@ To reduce CPU use, choose **Lower frame rate** in the menu bar. This switches ac
 
 **Est. today** under the clock shows the estimated token cost since local midnight across open sessions, including other pages. Closing a session removes its share. A `+` means the total is partial. A dash means no estimate is available.
 
-Each card shows a project name, a short thread or terminal ID, the current state and its duration. The context bar turns yellow at 85% and red at 95%, or at 75% and 85% for Claude so it warns before Claude Code auto-compacts. **Tool calls** counts actions in the current or most recent turn. **API est.** estimates the session's token cost in USD using the rates in [Costs.m](Costs.m). Your actual bill can differ.
+Codex and Claude cards show a project name, a short thread or terminal ID, the current state and its duration. The context bar turns yellow at 85% and red at 95%, or at 75% and 85% for Claude so it warns before Claude Code auto-compacts. **Tool calls** counts actions in the current or most recent turn. **API est.** estimates the session's token cost in USD using the rates in [Costs.m](Costs.m). Your actual bill can differ.
 
 **Closing a terminal clears its card** on the next successful scan, typically within a second. Idle terminals stay visible. If you resume a Codex thread from another client such as your phone, its card can return when a new turn starts on this Mac. See [session detection](docs/guide.md#session-detection) for details and limits.
+
+### Antigravity Desktop
+
+![Two Antigravity cards with step counts beside Codex and Claude sessions](docs/images/antigravity.png)
+
+**Show Antigravity** is on by default. Its purple section appears while the desktop app runs and disappears when it quits. Turn the option off to hide the section. Agent Display remembers your choice.
+
+The main session shows how many workers are active. Each worker has its own card with its project, status and step count. The local index has no reliable token or cost fields, so Antigravity is excluded from the dollar estimate. The `+` marks that gap.
 
 ### When an agent needs you
 
 ![A yellow banner identifies Claude's iOS Client in Terminal 01 and asks for approval.](docs/images/approval.png)
 
-The yellow banner names the session and the action it needs. Reply in the original terminal. With several pending requests, the banner rotates every four seconds. Enable **Chime when input is needed** for an audible alert.
+The yellow banner names the session and the action it needs. Reply in the original terminal or app. With several pending requests, the banner rotates every four seconds. Enable **Chime when input is needed** for an audible alert.
 
 ### When the screen fills up
 
@@ -58,7 +66,7 @@ With the app running, check for `Live` in `state` and an increasing `acknowledge
 | Waiting for LIAN LI | Connect one supported panel with a USB data cable. Choose **Reconnect screen**. |
 | Display busy or in use | Quit any other app driving the panel, then reconnect it from the menu. |
 | Frozen image | Select **Resume updates** if paused. The panel can retain its last frame after the app quits. |
-| Missing session or alert | Check **Open sessions** and the `warning` field. [The guide](docs/guide.md#session-detection) lists the local files and detection limits. |
+| Missing session or alert | Check **Open sessions** and the `warning` field. For Antigravity, check **Show Antigravity** too. [The guide](docs/guide.md#session-detection) lists the local files and detection limits. |
 
 ## Develop and test
 

@@ -28,19 +28,27 @@
 @interface Roster ()
 // Retain even a departed owner's identity until its lock or attachment changes.
 @property(copy) NSDictionary<NSString *,TerminalThread *> *terminals;
+@property NSTimeInterval antigravityRead;
 @end
 
+NSString *providerName(Provider provider) {
+    return @[@"Claude",@"Codex",@"Antigravity"][provider];
+}
+
 @implementation Session
+- (BOOL)codex {return self.provider==ProviderCodex;}
+- (BOOL)antigravity {return self.provider==ProviderAntigravity;}
 - (NSString *)actionText {
     if(self.phase!=Waiting)return @"";
     switch(self.need){
         case AnswerQuestion: return @"Answer question";
         case ReviewApproval: return @"Approve or deny";
         case CheckDialog: return @"Check dialog";
-        default: return self.codex?@"Check thread":@"Check terminal";
+        default: return self.antigravity?@"Check app":self.codex?@"Check thread":@"Check terminal";
     }
 }
 - (NSString *)identifier {
+    if(self.antigravity)return self.steps?[NSString stringWithFormat:@"%@ %@",self.subagent?@"Agent":@"Session",self.tag]:@"Desktop app";
     if(self.codex)return [NSString stringWithFormat:@"Thread %@",self.tag];
     return [self.tag hasPrefix:@"T"]?[NSString stringWithFormat:@"Terminal %@",[self.tag substringFromIndex:1]]:self.tag;
 }
@@ -50,17 +58,16 @@
 }
 @end
 @implementation Roster
-- (NSUInteger)count { return self.codex.count + self.claude.count; }
+- (NSArray<NSArray<Session *> *> *)groups {return @[self.codex?:@[],self.claude?:@[],self.antigravity?:@[]];}
+- (NSUInteger)count { return self.codex.count + self.claude.count + self.antigravity.count; }
 - (NSUInteger)countFor:(Phase)p {
     NSUInteger n=0;
-    for (Session *s in self.codex) if (s.phase==p) n++;
-    for (Session *s in self.claude) if (s.phase==p) n++;
+    for(NSArray *group in self.groups)for(Session *s in group)if(s.phase==p)n++;
     return n;
 }
 - (NSArray<Session *> *)waiting {
     NSMutableArray *out=[NSMutableArray array];
-    for(Session *s in self.codex)if(s.phase==Waiting)[out addObject:s];
-    for(Session *s in self.claude)if(s.phase==Waiting)[out addObject:s];
+    for(NSArray *group in self.groups)for(Session *s in group)if(s.phase==Waiting)[out addObject:s];
     return out;
 }
 @end
@@ -92,7 +99,7 @@ static NSString *shortLabel(NSString *candidate, NSString *dir, NSString *fallba
         label=dir.lastPathComponent;
     if (!label.length || [label rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location!=NSNotFound) return fallback;
     NSDictionary *special=@{@"ios":@"iOS", @"macos":@"macOS", @"api":@"API", @"ui":@"UI", @"pcb":@"PCB",
-        @"usb":@"USB", @"ai":@"AI", @"cli":@"CLI", @"ux":@"UX", @"p-and-l":@"P&L"};
+        @"usb":@"USB", @"ai":@"AI", @"cli":@"CLI", @"ux":@"UX", @"pr":@"PR", @"p-and-l":@"P&L"};
     if (special[label.lowercaseString]) return special[label.lowercaseString];
     NSMutableArray *parts=[NSMutableArray array];
     for (NSString *word in [label componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" -_"]]) {
@@ -117,7 +124,7 @@ static InputNeed inputNeed(NSString *status) {
     return NoInput;
 }
 
-static Phase claudePhase(NSString *status) {
+static Phase sessionPhase(NSString *status) {
     NSString *s=status.lowercaseString;
     if ([@[@"busy",@"working",@"running",@"thinking",@"active",@"processing",@"streaming"] containsObject:s]) return Working;
     if (inputNeed(s)) return Waiting;
@@ -192,7 +199,7 @@ static NSArray *readClaude(NSString *root, NSMutableArray *issues) {
         s.label=shortLabel(name,string(m[@"cwd"]),@"Claude");
         s.key=string(m[@"sessionId"]).length ? m[@"sessionId"] : file;
         s.tag=tag?:[NSString stringWithFormat:@"#%d",pid];
-        s.phase=claudePhase(status);
+        s.phase=sessionPhase(status);
         if(s.phase==Waiting){
             s.need=inputNeed(string(m[@"waitingFor"]))?:inputNeed(string(m[@"status"]));
         }
@@ -482,7 +489,7 @@ static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous
         // mtime after a terminal exits cannot establish a new writer.
         TerminalThread *t=live[sid];
         if (t.needsNewTurn && (!hasTurn || sqlite3_column_double(turn,1)<floor(t.writerCreated))) continue;
-        Session *s=[Session new];s.codex=YES;s.key=sid;
+        Session *s=[Session new];s.provider=ProviderCodex;s.key=sid;
         s.tag=[sid substringWithRange:NSMakeRange(4,4)].uppercaseString;
         s.label=@"Codex";
         if (meta) {
@@ -527,14 +534,151 @@ static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous
     return ordered(result);
 }
 
-Roster *readRosterAfter(NSString *home,Roster *previous) {
+// Antigravity Desktop writes its main PID into an Electron singleton symlink.
+// Check the process itself. Helpers can outlive the main application.
+static double antigravityLaunch(NSString *home) {
+    NSString *path=[home stringByAppendingPathComponent:@"Library/Application Support/Antigravity/SingletonLock"];
+    NSString *target=[NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:path error:nil];
+    NSString *suffix=[target componentsSeparatedByString:@"-"].lastObject;
+    pid_t pid=suffix.intValue;
+    if(pid<=1 || ![suffix isEqual:@(pid).stringValue])return 0;
+    struct proc_bsdinfo pi={0};
+    if(proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&pi,sizeof pi)!=sizeof pi || !liveProcess(&pi) ||
+       strcmp(pi.pbi_comm,"Antigravity"))return 0;
+    return processStart(&pi);
+}
+
+static NSSet<NSString *> *presentConversations(NSString *dir) {
+    NSMutableSet *held=[NSMutableSet set];
+    for(NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil]){
+        NSString *key=name.stringByDeletingPathExtension;
+        if(![name.pathExtension isEqual:@"lock"] || ![[NSUUID alloc] initWithUUIDString:key])continue;
+        int fd=open([dir stringByAppendingPathComponent:name].fileSystemRepresentation,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+        if(fd<0)continue;
+        struct stat st;
+        if(!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid==getuid() &&
+           flock(fd,LOCK_SH|LOCK_NB)<0 && errno==EWOULDBLOCK)[held addObject:key];
+        close(fd);
+    }
+    return held;
+}
+
+static NSString *workspaceLabel(NSString *uris) {
+    if(!uris.length || uris.length>16384)return nil;
+    id paths=[NSJSONSerialization JSONObjectWithData:[uris dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    if(![paths isKindOfClass:NSArray.class])return nil;
+    for(id value in paths) {
+        NSURL *url=[NSURL URLWithString:string(value)];
+        if(url.isFileURL && url.lastPathComponent.length && ![url.lastPathComponent isEqual:@"/"])
+            return shortLabel(nil,url.path,@"Workspace");
+    }
+    return nil;
+}
+
+// Antigravity closes the WAL and its shared memory when idle. Do not recreate
+// them for a read. Accept a checkpoint-only read only if it stayed unchanged.
+static sqlite3 *openAntigravityIndex(NSString *file,BOOL *checkpoint,struct stat *before) {
+    struct stat sidecar;
+    if(lstat(file.fileSystemRepresentation,before) || !S_ISREG(before->st_mode) || before->st_uid!=getuid())return NULL;
+    if(!lstat([file stringByAppendingString:@"-wal"].fileSystemRepresentation,&sidecar)){
+        if(!S_ISREG(sidecar.st_mode) || sidecar.st_uid!=getuid() ||
+           lstat([file stringByAppendingString:@"-shm"].fileSystemRepresentation,&sidecar) ||
+           !S_ISREG(sidecar.st_mode) || sidecar.st_uid!=getuid())return NULL;
+        return openDB(file);
+    }
+    if(errno!=ENOENT)return NULL;
+    *checkpoint=YES;
+    NSString *uri=[[NSURL fileURLWithPath:file].absoluteString stringByAppendingString:@"?immutable=1"];
+    sqlite3 *db=NULL;
+    if(sqlite3_open_v2(uri.UTF8String,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_URI|SQLITE_OPEN_NOMUTEX,NULL)!=SQLITE_OK){
+        sqlite3_close(db);return NULL;
+    }
+    return db;
+}
+
+static BOOL unchangedCheckpoint(NSString *file,struct stat before) {
+    struct stat after;
+    return lstat([file stringByAppendingString:@"-wal"].fileSystemRepresentation,&after)<0 && errno==ENOENT &&
+           !lstat(file.fileSystemRepresentation,&after) && before.st_dev==after.st_dev && before.st_ino==after.st_ino &&
+           before.st_size==after.st_size && before.st_mtimespec.tv_sec==after.st_mtimespec.tv_sec &&
+           before.st_mtimespec.tv_nsec==after.st_mtimespec.tv_nsec;
+}
+
+static NSArray *readAntigravity(NSString *home,Roster *previous,Roster *next) {
+    double launched=antigravityLaunch(home);
+    if(!launched)return @[];
+    NSString *dir=[home stringByAppendingPathComponent:@".gemini/antigravity"];
+    NSSet *held=presentConversations([dir stringByAppendingPathComponent:@"presence"]);
+    NSString *file=[dir stringByAppendingPathComponent:@"conversation_summaries.db"];
+    struct stat st={0};
+    BOOL checkpoint=NO;
+    sqlite3 *db=openAntigravityIndex(file,&checkpoint,&st);
+    // Only display metadata. Never read titles, previews, messages or raw summaries.
+    sqlite3_stmt *rows=statement(db,
+        "SELECT conversation_id,parent_conversation_id,workspace_uris,agent_name,status,step_count,"
+        "strftime('%s',last_modified_time),not_fully_idle FROM conversation_summaries "
+        "WHERE killed=0 AND (nesting_depth=0 OR not_fully_idle OR status!='CASCADE_RUN_STATUS_IDLE') "
+        "ORDER BY nesting_depth,conversation_id");
+    NSMutableArray *visible=[NSMutableArray array];
+    NSMutableDictionary<NSString *,Session *> *byID=[NSMutableDictionary dictionary];
+    int rc=SQLITE_ERROR;
+    while(rows && (rc=sqlite3_step(rows))==SQLITE_ROW) {
+        NSString *key=col(rows,0),*parentID=col(rows,1);
+        if(![[NSUUID alloc] initWithUUIDString:key])continue;
+        Session *parent=byID[parentID];
+        NSString *status=col(rows,4);
+        NSString *prefix=@"CASCADE_RUN_STATUS_";
+        if([status hasPrefix:prefix])status=[status substringFromIndex:prefix.length];
+        Phase phase=sessionPhase(status);
+        double updated=sqlite3_column_double(rows,6);
+        BOOL busy=phase==Working || phase==Waiting;
+        if(parentID.length) {
+            if(!parent || (!busy && !sqlite3_column_int(rows,7)))continue;
+        } else if(![held containsObject:key] && !(busy && updated>=floor(launched)))continue;
+        Session *s=[Session new];s.provider=ProviderAntigravity;s.key=key;
+        s.tag=[key substringToIndex:4].uppercaseString;
+        s.subagent=parent!=nil;
+        s.project=parent.project?:workspaceLabel(col(rows,2));
+        s.label=parent?shortLabel(col(rows,3),nil,@"Subagent"):s.project?:@"Antigravity";
+        s.phase=phase;
+        if(phase==Waiting)s.need=inputNeed(status);
+        s.steps=@(sqlite3_column_int64(rows,5));
+        s.opened=launched;
+        s.since=MAX(launched,updated);
+        if(parent){parent.workers++;if(busy)parent.activeWorkers++;}
+        byID[key]=s;
+        [visible addObject:s];
+    }
+    sqlite3_finalize(rows);sqlite3_close(db);
+    double now=NSDate.date.timeIntervalSince1970;
+    if(rc==SQLITE_DONE && (!checkpoint || unchangedCheckpoint(file,st))){
+        next.antigravityRead=now;
+        if(visible.count)return visible;
+    } else if(previous.antigravity.firstObject.opened==launched && now-previous.antigravityRead<4) {
+        // Keep a good snapshot briefly if the index is busy during a write.
+        next.antigravityRead=previous.antigravityRead;
+        return previous.antigravity;
+    }
+    Session *app=[Session new];app.provider=ProviderAntigravity;
+    app.label=@"Antigravity";app.tag=@"App";app.key=@"antigravity-app";
+    app.phase=Open;app.opened=app.since=launched;
+    app.activity=rc==SQLITE_DONE?@"No active session":@"Status unavailable";
+    return @[app];
+}
+
+Roster *readDisplayRoster(NSString *home,Roster *previous,BOOL includeAntigravity) {
     Roster *r=[Roster new];
     NSMutableArray *issues=[NSMutableArray array];
     r.codex=readCodex(home,issues,previous,r);
     r.claude=readClaude(home,issues);
+    r.antigravity=includeAntigravity?readAntigravity(home,previous,r):@[];
     r.warning=[issues componentsJoinedByString:@" · "];
     updateTokenCosts(r);
     return r;
+}
+
+Roster *readRosterAfter(NSString *home,Roster *previous) {
+    return readDisplayRoster(home,previous,YES);
 }
 
 Roster *readRoster(NSString *home) {
@@ -544,17 +688,20 @@ Roster *readRoster(NSString *home) {
 BOOL observeTransitions(Roster *previous,Roster *next,NSTimeInterval now) {
     BOOL freshRequest=NO;
     if(!next)return NO;
-    for (int i=0;i<2;i++){
-        NSArray *old=i?previous.claude:previous.codex;
-        NSArray *fresh=i?next.claude:next.codex;
+    NSArray *prior=previous.groups,*groups=next.groups;
+    for (NSUInteger i=0;i<groups.count;i++){
+        NSArray *old=prior[i],*fresh=groups[i];
         NSMutableDictionary *keys=[NSMutableDictionary dictionary];
         for(Session *s in old)keys[s.key]=s;
         for(Session *s in fresh){
             Session *from=keys[s.key];
+            if(from==s)continue;
+            if(s.antigravity && from && from.opened==s.opened)
+                s.since=from.phase==s.phase?from.since:now;
             if(s.phase==Waiting){
                 BOOL continuing=from.phase==Waiting && from.need==s.need;
                 if(!continuing)freshRequest=YES;
-                if(s.codex)s.since=continuing?from.since:now;
+                if(s.codex || s.antigravity)s.since=continuing?from.since:now;
             }
             if(s.phase!=Idle)continue;
             if (from.phase==Working && s.since>0 && fabs(now-s.since)<20) s.completedAt=now;
