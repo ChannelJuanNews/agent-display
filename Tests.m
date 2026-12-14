@@ -103,6 +103,32 @@ static void testContext(NSString *root) {
     REQUIRE(!claudeContext(root,@{@"sessionId":@"../../outside"}));
     puts("PASS  Claude tokens • cache reads + writes, sidechains, compaction, models, unknowns and moved sessions");
 
+    // Claude Code's own per-model window narrows the default model capacity.
+    NSString *config=[root stringByAppendingPathComponent:@".claude.json"];
+    save(config,@{@"cachedFeatureFlags":@{@"tengu_glimmering_blanket":@{@"windows":@{
+        @"claude-opus-5-5":@400000,@"claude-opus-5":@300000,@"claude-next-1":@500000}}}});
+    append(project,claudeUsage(@"claude-opus-5-5",@2));
+    REQUIRE([claudeContext(root,registry).summary isEqual:@"183,834 / 400,000 tokens (46%)"]);
+    append(project,claudeUsage(@"claude-opus-5-5-20261101",@2));
+    REQUIRE(claudeContext(root,registry).window.integerValue==400000);
+    append(project,claudeUsage(@"claude-next-1",@2));
+    REQUIRE(claudeContext(root,registry).window.integerValue==500000);
+    append(project,claudeUsage(@"claude-opus-5-5[1m]",@2));
+    REQUIRE(claudeContext(root,registry).window.integerValue==1000000);
+    NSMutableDictionary *sized=[claudeUsage(@"claude-opus-5-5",@2) mutableCopy];
+    sized[@"contextWindowSize"]=@1000000;append(project,sized);
+    REQUIRE(claudeContext(root,registry).window.integerValue==1000000);
+    REQUIRE(claudeContext(root,moved).window.integerValue==300000);
+    append(project,claudeUsage(@"claude-opus-5-5",@2));
+    REQUIRE(claudeContext(root,registry).window.integerValue==400000);
+    // A half-written config keeps the last good table.
+    [@"{\"cachedFeatureFlags\":" writeToFile:config atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    REQUIRE(claudeContext(root,registry).window.integerValue==400000);
+    [NSFileManager.defaultManager removeItemAtPath:config error:nil];
+    REQUIRE(claudeContext(root,registry).window.integerValue==1000000);
+    append(project,@{@"type":@"system",@"subtype":@"compact_boundary"});
+    puts("PASS  Claude windows • Claude Code's per-model window, dated IDs, [1m], explicit sizes and config rewrites");
+
     NSDictionary *prompt=@{@"type":@"user",@"promptId":@"first",@"message":@{@"role":@"user",@"content":@"Test"}};
     NSDictionary *tools=@{@"type":@"assistant",@"message":@{@"role":@"assistant",@"content":@[
         @{@"type":@"tool_use",@"id":@"c1"},@{@"type":@"tool_use",@"id":@"c2"},@{@"type":@"text"}]}};
