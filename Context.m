@@ -215,39 +215,121 @@ ContextUsage *codexContext(NSString *home,NSString *sid,NSString *rollout) {
     return snapshot(rollout,sid,YES);
 }
 
-// Claude Code caches the working window it gives each model in ~/.claude.json,
-// and it can be smaller than the model's capacity (400K for the 1M families
-// since late 2026). Auto-compaction follows that window, so the bar should too.
-static NSNumber *configuredWindow(NSString *home,NSString *model) {
-    if(!model.length)return nil;
-    static NSDictionary *windows,*lastFull;
-    static NSArray *stamp;
-    static double emptySince;
-    NSString *file=[home stringByAppendingPathComponent:@".claude.json"];
+// Never copy the config into our cache. Only Claude model IDs and positive
+// integer capacities can cross the boundary in either direction.
+static NSDictionary *windowSizes(NSDictionary *raw,BOOL forDisk) {
+    NSMutableDictionary *sizes=[NSMutableDictionary dictionary];
+    for(NSString *key in raw){
+        NSNumber *size=capacity(raw[key]);
+        if(!size)continue;
+        NSString *model=key.lowercaseString;
+        if(forDisk && (model.length>96 ||
+           [model rangeOfString:@"\\Aclaude-[a-z0-9][a-z0-9.-]*\\z" options:NSRegularExpressionSearch].location==NSNotFound))continue;
+        sizes[model]=size;
+    }
+    return sizes.count?[sizes copy]:nil;
+}
+
+static BOOL privateDirectory(NSString *path) {
     struct stat st;
-    NSArray *key=nil;
-    if(!stat(file.fileSystemRepresentation,&st) && S_ISREG(st.st_mode) && st.st_uid==getuid() && st.st_size<=32*1024*1024)
-        key=@[file,@(st.st_ino),@(st.st_size),@(st.st_mtimespec.tv_sec),@(st.st_mtimespec.tv_nsec)];
-    NSDictionary *table;
+    return !lstat(path.fileSystemRepresentation,&st) && S_ISDIR(st.st_mode) &&
+           st.st_uid==getuid() && !(st.st_mode&0077);
+}
+
+static NSDictionary *loadWindowCache(NSString *path) {
+    if(!privateDirectory(path.stringByDeletingLastPathComponent))return nil;
+    struct stat st;
+    if(lstat(path.fileSystemRepresentation,&st) || !S_ISREG(st.st_mode) || st.st_uid!=getuid() ||
+       (st.st_mode&0077) || st.st_size<=0 || st.st_size>65536)return nil;
+    NSData *data=[NSData dataWithContentsOfFile:path];
+    NSDictionary *record=data?object([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]):nil;
+    NSNumber *since=record[@"emptySince"];
+    if(![since isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)since)==CFBooleanGetTypeID() ||
+       since.doubleValue<0 || since.doubleValue>NSDate.date.timeIntervalSince1970)return nil;
+    NSDictionary *sizes=windowSizes(object(record[@"windows"]),YES);
+    if(record.count!=2 || !sizes || ![sizes isEqual:record[@"windows"]])return nil;
+    return @{@"windows":sizes,@"emptySince":since};
+}
+
+// Publish a complete, owner-only file. A read-only cache directory must not
+// interfere with the in-memory limits or the rest of the dashboard.
+static BOOL saveWindowCache(NSString *path,NSDictionary *record) {
+    NSString *dir=path.stringByDeletingLastPathComponent;
+    if(record)[NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES
+        attributes:@{NSFilePosixPermissions:@0700} error:nil];
+    if(!privateDirectory(dir))return NO;
+    if(!record)return !unlink(path.fileSystemRepresentation) || errno==ENOENT;
+    NSData *data=[NSJSONSerialization dataWithJSONObject:record options:0 error:nil];
+    if(!data.length || data.length>65536)return NO;
+    char tmp[PATH_MAX];
+    if(strlcpy(tmp,[path stringByAppendingString:@".XXXXXX"].fileSystemRepresentation,sizeof tmp)>=sizeof tmp)return NO;
+    int fd=mkstemp(tmp);
+    if(fd<0)return NO;
+    BOOL complete=write(fd,data.bytes,data.length)==(ssize_t)data.length;
+    if(close(fd) || !complete || rename(tmp,path.fileSystemRepresentation)){
+        unlink(tmp);return NO;
+    }
+    return YES;
+}
+
+// The live table takes precedence. A restart or another rewrite of an empty
+// table must never restart the one-hour allowance.
+static NSDictionary *workingWindows(NSString *home,BOOL persist) {
+    static NSString *source,*cache;
+    static NSDictionary *windows,*saved;
+    static NSArray *stamp;
+    static double emptySince,retryAt;
+    static BOOL dirty;
     @synchronized(NSProcessInfo.processInfo){
+        NSString *file=[home stringByAppendingPathComponent:@".claude.json"];
+        if(![source isEqual:file]){
+            source=file;
+            cache=[home stringByAppendingPathComponent:@"Library/Caches/com.juan.agent-display/claude-windows-v1.json"];
+            saved=loadWindowCache(cache);
+            windows=saved[@"windows"];
+            emptySince=[saved[@"emptySince"] doubleValue];
+            stamp=nil;retryAt=0;
+        }
+        struct stat st={0};
+        BOOL exists=!stat(file.fileSystemRepresentation,&st) && S_ISREG(st.st_mode) &&
+                    st.st_uid==getuid() && st.st_size<=32*1024*1024;
+        NSArray *key=exists?@[@(st.st_ino),@(st.st_size),@(st.st_mtimespec.tv_sec),@(st.st_mtimespec.tv_nsec)]:@[];
+        double now=NSDate.date.timeIntervalSince1970;
         if(![key isEqual:stamp]){
-            NSData *data=key?[NSData dataWithContentsOfFile:file]:nil;
+            NSData *data=exists?[NSData dataWithContentsOfFile:file]:nil;
             NSDictionary *config=data?object([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]):nil;
-            // Keep the last good table while Claude Code rewrites the file.
-            if(config || !key){
-                windows=object(object(object(config[@"cachedFeatureFlags"])[@"tengu_glimmering_blanket"])[@"windows"]);
-                stamp=key;
-                double changed=st.st_mtimespec.tv_sec+st.st_mtimespec.tv_nsec*1e-9;
-                if(windows.count){lastFull=windows;emptySince=0;}
-                else if(!key)lastFull=nil;
+            NSDictionary *flags=object(config[@"cachedFeatureFlags"]);
+            // Custom model aliases still work in memory. Persist only Claude IDs.
+            NSDictionary *fresh=windowSizes(object(object(flags[@"tengu_glimmering_blanket"])[@"windows"]),NO);
+            if(fresh || !exists){windows=fresh;emptySince=0;}
+            else if(windows){
+                double changed=MIN(now,st.st_mtimespec.tv_sec+st.st_mtimespec.tv_nsec*1e-9);
+                if(changed<=0){windows=nil;emptySince=0;}
                 else emptySince=emptySince?MIN(emptySince,changed):changed;
             }
+            stamp=exists && !data?nil:key;dirty=YES;
         }
-        table=windows;
-        // Claude Code can empty the table for a few minutes and then refill it.
-        // Keep the last full table for an hour before trusting an empty one.
-        if(!table.count && lastFull && NSDate.date.timeIntervalSince1970-emptySince<3600)table=lastFull;
+        if(emptySince && (now-emptySince>=3600 || now<emptySince)){
+            windows=nil;emptySince=0;dirty=YES;
+        }
+        if(persist && dirty && now>=retryAt){
+            NSDictionary *sizes=windowSizes(windows,YES);
+            NSDictionary *record=sizes?@{@"windows":sizes,@"emptySince":@(emptySince)}:nil;
+            if(record==saved || [record isEqual:saved] || saveWindowCache(cache,record)){
+                saved=record;dirty=NO;retryAt=0;
+            }else retryAt=now+60;
+        }
+        return windows;
     }
+}
+
+void refreshClaudeWindowCache(NSString *home) {
+    workingWindows(home,YES);
+}
+
+static NSNumber *configuredWindow(NSString *home,NSString *model) {
+    if(!model.length)return nil;
+    NSDictionary *table=workingWindows(home,NO);
     NSString *name=model.lowercaseString;
     NSNumber *size=capacity(table[name]);
     if(size)return size;

@@ -164,6 +164,95 @@ static void testContext(NSString *root) {
     REQUIRE(claudeContext(root,moved).toolCalls.integerValue==2);
     puts("PASS  Claude calls • count unique tools, ignore results, preserve across compaction and reset at new prompt");
 }
+// Each check execs a clean copy so a previous in-memory window cannot help.
+static void expectWindowAtLaunch(NSString *home,NSString *sid,int expected) {
+    NSString *exe=NSBundle.mainBundle.executablePath;
+    NSTask *probe=[NSTask new];
+    probe.executableURL=[NSURL fileURLWithPath:exe];
+    probe.arguments=@[@"--test-window",home,sid,@(expected).stringValue];
+    REQUIRE([probe launchAndReturnError:nil]);
+    [probe waitUntilExit];
+    REQUIRE(probe.terminationReason==NSTaskTerminationReasonExit && probe.terminationStatus==0);
+}
+static void testWindowRestart(NSString *root) {
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *home=[root stringByAppendingPathComponent:@"launch"];
+    NSString *dir=[home stringByAppendingPathComponent:@".claude/projects/-tmp-atlas-ios"];
+    REQUIRE([fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *sid=NSUUID.UUID.UUIDString;
+    NSString *project=[dir stringByAppendingFormat:@"/%@.jsonl",sid];
+    NSString *config=[home stringByAppendingPathComponent:@".claude.json"];
+    NSString *path=[home stringByAppendingPathComponent:@"Library/Caches/com.juan.agent-display/claude-windows-v1.json"];
+    NSDictionary *sizes=@{@"claude-opus-5-5":@400000,@"claude-opus-5":@300000};
+    NSMutableDictionary *raw=[sizes mutableCopy];
+    [raw addEntriesFromDictionary:@{@"claude-negative":@(-1),@"claude-bool":@YES,@"claude-float":@1.5,
+        @"claude-bad/key":@400000,@"claude-string":@"no", @"private-field":@42}];
+    NSDictionary *full=@{@"other":@"never copied",@"cachedFeatureFlags":@{@"tengu_glimmering_blanket":@{@"windows":raw}}};
+    NSDictionary *empty=@{@"cachedFeatureFlags":@{@"tengu_glimmering_blanket":@{}}};
+    NSDictionary *(^cached)(void)=^NSDictionary *{
+        NSData *data=[NSData dataWithContentsOfFile:path];
+        return data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
+    };
+    save(project,claudeUsage(@"claude-opus-5-5-20261101",@2));
+    save(config,empty);
+    expectWindowAtLaunch(home,sid,1000000);
+    REQUIRE(![fm fileExistsAtPath:path]);
+    save(config,full);
+    expectWindowAtLaunch(home,sid,400000);
+    struct stat before,after;
+    REQUIRE(!lstat(path.fileSystemRepresentation,&before) && (before.st_mode&0777)==0600);
+    REQUIRE(!lstat(path.stringByDeletingLastPathComponent.fileSystemRepresentation,&after) && (after.st_mode&0777)==0700);
+    REQUIRE(([cached() isEqual:@{@"windows":sizes,@"emptySince":@0}]));
+    expectWindowAtLaunch(home,sid,400000);
+    REQUIRE(!stat(path.fileSystemRepresentation,&after) && before.st_ino==after.st_ino);
+    // A rewrite while the app is closed must not wipe the last good reading.
+    [@"{" writeToFile:config atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    expectWindowAtLaunch(home,sid,400000);
+    save(config,empty);
+    time_t start=time(NULL)-1800;
+    struct timeval earlier[2]={{start,0},{start,0}};
+    REQUIRE(!utimes(config.fileSystemRepresentation,earlier));
+    expectWindowAtLaunch(home,sid,400000);
+    REQUIRE([cached()[@"emptySince"] longLongValue]==start);
+    save(config,empty);
+    expectWindowAtLaunch(home,sid,400000);
+    REQUIRE([cached()[@"emptySince"] longLongValue]==start);
+    save(project,claudeUsage(@"claude-opus-5-5[1m]",@2));
+    expectWindowAtLaunch(home,sid,1000000);
+    NSMutableDictionary *explicit=[claudeUsage(@"claude-opus-5-5",@2) mutableCopy];
+    explicit[@"contextWindowSize"]=@240000;
+    save(project,explicit);
+    expectWindowAtLaunch(home,sid,240000);
+    save(project,claudeUsage(@"claude-opus-5-5",@2));
+    // Age just the stored start, leaving a freshly rewritten empty config.
+    save(path,@{@"windows":sizes,@"emptySince":@(time(NULL)-3700)});
+    REQUIRE(!chmod(path.fileSystemRepresentation,0600));
+    expectWindowAtLaunch(home,sid,1000000);
+    REQUIRE(![fm fileExistsAtPath:path]);
+    save(config,empty);
+    expectWindowAtLaunch(home,sid,1000000);
+    [@"broken" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    REQUIRE(!chmod(path.fileSystemRepresentation,0600));
+    expectWindowAtLaunch(home,sid,1000000);
+    save(config,@{@"cachedFeatureFlags":@{@"tengu_glimmering_blanket":@{@"windows":@{@"claude-opus-5-5":@350000}}}});
+    expectWindowAtLaunch(home,sid,350000);
+    save(config,empty);
+    expectWindowAtLaunch(home,sid,350000);
+    REQUIRE([fm removeItemAtPath:config error:nil]);
+    expectWindowAtLaunch(home,sid,1000000);
+    REQUIRE(![fm fileExistsAtPath:path]);
+    // An unavailable cache must still allow the current process to hold limits.
+    NSString *cacheDir=path.stringByDeletingLastPathComponent;
+    REQUIRE([fm removeItemAtPath:cacheDir error:nil]);
+    save(cacheDir,@{@"blocked":@YES});
+    NSDictionary *registry=@{@"sessionId":sid,@"cwd":@"/tmp/atlas_ios"};
+    save(config,full);refreshClaudeWindowCache(home);
+    save(config,empty);refreshClaudeWindowCache(home);
+    REQUIRE(claudeContext(home,registry).window.integerValue==400000);
+    expectWindowAtLaunch(home,sid,1000000);
+    puts("PASS  Claude restart • private cache, original expiry, no redundant writes, overrides, refill, deletion and disk failure");
+}
+
 static NSDictionary *usage(long long in,long long cached,long long write,long long out){
     return @{@"input_tokens":@(in),@"cached_input_tokens":@(cached),@"cache_write_input_tokens":@(write),
              @"output_tokens":@(out),@"reasoning_output_tokens":@(out/2),@"total_tokens":@(in+out)};
@@ -883,6 +972,15 @@ static void testAntigravity(NSString *root) {
     puts("PASS  Antigravity • app lifetime, option, presence, workers, steps, WAL updates, alerts, exit and restart");
 }
 int main(int argc,const char **argv) {
+    if(argc==5 && !strcmp(argv[1],"--test-window")) @autoreleasepool {
+        NSString *home=@(argv[2]);
+        refreshClaudeWindowCache(home);
+        NSDictionary *registry=@{@"sessionId":@(argv[3]),@"cwd":@"/tmp/atlas_ios"};
+        NSInteger actual=claudeContext(home,registry).window.integerValue;
+        if(actual==atoi(argv[4]))return 0;
+        fprintf(stderr,"Fresh process expected %s tokens, got %ld\n",argv[4],(long)actual);
+        return 1;
+    }
     if (argc==2 && !strcmp(argv[1],"--test-terminal")) {
         char c;
         return write(STDOUT_FILENO,"!",1)==1 && read(STDIN_FILENO,&c,1)==1 ? 0 : 1;
@@ -890,6 +988,7 @@ int main(int argc,const char **argv) {
     @autoreleasepool{
         NSString *root=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         testContext(root);
+        testWindowRestart(root);
         testCosts(root);
         testSessions(root);
         testTerminalExits(root);

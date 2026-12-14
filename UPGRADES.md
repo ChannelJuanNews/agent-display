@@ -4,14 +4,21 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
-2. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
-3. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
-4. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
-5. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-6. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+1. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
+2. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
+3. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
+4. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
+5. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Keep Claude context limits across display restarts
+
+An empty Claude window table at launch could briefly turn a 400,000-token context bar into a 1,000,000-token bar. The app now saves validated Claude model IDs, limits and the start of the empty interval in an owner-only cache. A new process uses the remaining time from the same one-hour allowance. New values take priority immediately. Explicit windows and explicit 1M requests still win. Removing the configuration or reaching the deadline clears the stored limits.
+
+A fresh-process test reproduced the original error. It now exercises multiple launches, malformed and empty files, the original expiry, changed values, removal, explicit overrides, filtering, file permissions and an unavailable cache. The core suite also passed AddressSanitizer and UndefinedBehaviorSanitizer. The reference PNGs stayed byte-identical.
+
+Changes are in `Context.h`, `Context.m`, `Main.m`, `Tests.m`, `README.md`, `docs/guide.md` and `UPGRADES.md`. Local `main` advanced to the PR #12 merge and the previous branch was deleted locally and on GitHub.
 
 ### 2026-12-13 · Show Antigravity Desktop and its workers
 
