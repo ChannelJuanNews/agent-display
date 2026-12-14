@@ -63,6 +63,10 @@ When you quit or kill a terminal agent, its card, alerts, and cost entry clear o
 
 **Codex** can keep a thread locked in its shared server after the terminal closes. For terminal sessions the display matches the working directory and attachment times to a live Codex terminal, then tracks the process ID and launch time together. This keeps two terminals in the same project separate. It uses file timestamps under `~/.codex/tui-thread-reference-capabilities` when present. A resumed session can reappear when it attaches again. Background work may continue in the server after its terminal card disappears.
 
+**Resuming from a phone or another client.** Codex keeps the original terminal label on a thread. If the local server creates a new writer lock more than three seconds after the last terminal marker, Agent Display checks for a turn that started in the lock’s creation second or later. Once confirmed, the card follows that held lock independently of other terminals in the project. Returning to a terminal updates the marker and restores normal terminal exit tracking.
+
+This check uses local timestamps. Opening an old conversation without starting a turn may leave the card hidden. A client switch that reuses the same lock or happens within the three-second startup window can be indistinguishable from continued work in the original terminal.
+
 Matching is inferred because Codex doesn't put a terminal process ID in the writer lock. Sessions reopened from another directory or several terminals started together can be ambiguous. For other clients, older schemas without terminal metadata, or an unavailable process list, the display falls back to held locks in `~/.codex/thread-writer-locks`. The scanner reads `~/.codex/state_5.sqlite` and `~/.codex/thread_history_1.sqlite` in read-only mode and skips archived threads.
 
 The short activity labels use recent event categories and may lag the underlying task. The clock shows the local time on this Mac. The timer shows how long the current state or turn has lasted.
