@@ -43,7 +43,7 @@ Claude cards can recover the latest token count even after a large tool result. 
 
 **Show Antigravity** is on by default. Its purple section appears while the desktop app runs and disappears when it quits. Turn the option off to hide the section. Agent Display remembers your choice.
 
-The main session shows how many workers are active. Each worker has its own card with its project, status and step count. The local index has no reliable token or cost fields, so Antigravity is excluded from the dollar estimate. The `+` marks that gap.
+Open conversations, unfocused conversations with active background tasks or subagents, and live swarm workers each get their own card. When a conversation's local transcript is present, cards show token usage (yellow at 85%, red at 95%), current-turn tool calls, live activity, and **API est.** using Gemini 4 standard rates, and contribute to **Est. today**. Conversations without a transcript fall back to step counts and worker/project metadata, and mark **Est. today** with `+`. Pending approvals, questions, and artifact reviews read from Antigravity's waiting steps trigger the yellow **Needs you** banner even while the run status remains running.
 
 ### When an agent needs you
 
