@@ -3,6 +3,7 @@
 #import "Board.h"
 #import "CodexMonitor.h"
 #import <sys/file.h>
+#import <sys/time.h>
 #import <sys/wait.h>
 #import <unistd.h>
 #import <sqlite3.h>
@@ -124,10 +125,24 @@ static void testContext(NSString *root) {
     // A half-written config keeps the last good table.
     [@"{\"cachedFeatureFlags\":" writeToFile:config atomically:YES encoding:NSUTF8StringEncoding error:nil];
     REQUIRE(claudeContext(root,registry).window.integerValue==400000);
+    // A table emptied for a few minutes keeps the last full one for an hour.
+    NSDictionary *emptied=@{@"cachedFeatureFlags":@{@"tengu_glimmering_blanket":@{}}};
+    save(config,emptied);
+    REQUIRE(claudeContext(root,registry).window.integerValue==400000);
+    struct timeval past[2]={{time(NULL)-1800,0},{time(NULL)-1800,0}};
+    REQUIRE(!utimes(config.fileSystemRepresentation,past));
+    REQUIRE(claudeContext(root,registry).window.integerValue==400000);
+    past[0].tv_sec=past[1].tv_sec=time(NULL)-3700;
+    REQUIRE(!utimes(config.fileSystemRepresentation,past));
+    REQUIRE(claudeContext(root,registry).window.integerValue==1000000);
+    save(config,@{@"cachedFeatureFlags":@{@"tengu_glimmering_blanket":@{@"windows":@{@"claude-opus-5-5":@400000}}}});
+    REQUIRE(claudeContext(root,registry).window.integerValue==400000);
+    save(config,emptied);
+    REQUIRE(claudeContext(root,registry).window.integerValue==400000);
     [NSFileManager.defaultManager removeItemAtPath:config error:nil];
     REQUIRE(claudeContext(root,registry).window.integerValue==1000000);
     append(project,@{@"type":@"system",@"subtype":@"compact_boundary"});
-    puts("PASS  Claude windows • Claude Code's per-model window, dated IDs, [1m], explicit sizes and config rewrites");
+    puts("PASS  Claude windows • Claude Code's per-model window, dated IDs, [1m], explicit sizes, config rewrites and brief empty tables");
 
     NSDictionary *prompt=@{@"type":@"user",@"promptId":@"first",@"message":@{@"role":@"user",@"content":@"Test"}};
     NSDictionary *tools=@{@"type":@"assistant",@"message":@{@"role":@"assistant",@"content":@[

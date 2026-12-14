@@ -4,17 +4,25 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Correctness: a briefly empty window table flips Claude cards to 1M.** On 2026-12-13, Claude Code emptied its cached per-model window table at 6:28 PM and refilled it at 6:41 PM. For those 13 minutes the panel showed 1,000,000 instead of 400,000. Keep the last full table through a short empty spell (for example an hour) before falling back to the model default, and add a test for the empty-table case.
-2. **Reliability: the Codex tool count rereads the whole turn every scan.** `item_type` comes after the large `item_json` column and isn't indexed, and the database is reopened each scan, so a 10,000-item turn costs about 6% of a core. Cache the count per thread and turn, count only rows past the last seen `rollout_ordinal`, and recount when the row count or maximum ordinal goes down.
-3. **Reliability: every frame is redrawn and re-encoded at 15 fps.** Drawing the board takes about 9% of a core and the JPEG encode about 8%. Skip the encode and USB send when the board image is unchanged, or slow down when only small animations change.
+1. **Reliability: the Codex tool count rereads the whole turn every scan.** `item_type` comes after the large `item_json` column and isn't indexed, and the database is reopened each scan, so a 10,000-item turn costs about 6% of a core. Cache the count per thread and turn, count only rows past the last seen `rollout_ordinal`, and recount when the row count or maximum ordinal goes down.
+2. **Reliability: every frame is redrawn and re-encoded at 15 fps.** Drawing the board takes about 9% of a core and the JPEG encode about 8%. Skip the encode and USB send when the board image is unchanged, or slow down when only small animations change.
+3. **Readability: a narrow provider header drops its working count.** With two Codex cards and one working Claude card, the Claude header shows "Claude 1" with no "1 working". Shorten the label (for example "1 active") or give the count priority over spacing.
 4. **Readability: bar colors rarely warn before compaction.** The bar turns yellow at 85% and red at 95% of the window, but Claude Code auto-compacts at about 92% of its window. Consider thresholds based on the compaction point. This is a design decision, so ask first.
 5. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing (for example, before its first write), `claudeContext` lists every folder under `~/.claude/projects` on each scan. Cache the miss for a few seconds or until the directory changes.
-6. **Features: daily cost summary.** Add a menu item showing today's estimated cost across open sessions. It's local and read-only, built from the existing cost tallies.
-7. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
-8. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-9. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+6. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
+7. **Features: daily cost summary.** Add a menu item showing today's estimated cost across open sessions. It's local and read-only, built from the existing cost tallies.
+8. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
+9. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
+10. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Hold the window table through a brief empty spell
+
+On 2026-12-13, Claude Code emptied its cached per-model window table at 6:28 PM and refilled it at 6:41 PM, so Claude cards showed 1,000,000 instead of 400,000 for 13 minutes. `configuredWindow` now keeps the last full table when the config parses but the table is empty or missing. The hold lasts up to an hour, measured from the config file's modification time when the empty table first appeared. After that, the display trusts the empty table and uses the model default, so a real end to the cap shows up within an hour. A deleted config file still clears the table at once.
+
+- **Files:** `Context.m`, `Tests.m`, `docs/guide.md`, `UPGRADES.md`
+- **Verified:** The "Claude windows" test now empties the table and requires 400,000 to hold, back-dates the file by 30 minutes (still held) and then by 62 minutes (falls back to 1,000,000), then refills and empties the table again. It failed at the first hold check before the change and passes after. `./test.sh` passes all 18 groups, `./build.sh` has no warnings, and `./preview.sh` renders. With the panel connected, the relaunched app reached `Live` with no faults and showed the 400,000 window.
 
 ### 2026-12-13 · Rotate frames with a pixel copy
 

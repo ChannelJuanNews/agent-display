@@ -220,8 +220,9 @@ ContextUsage *codexContext(NSString *home,NSString *sid,NSString *rollout) {
 // since late 2026). Auto-compaction follows that window, so the bar should too.
 static NSNumber *configuredWindow(NSString *home,NSString *model) {
     if(!model.length)return nil;
-    static NSDictionary *windows;
+    static NSDictionary *windows,*lastFull;
     static NSArray *stamp;
+    static double emptySince;
     NSString *file=[home stringByAppendingPathComponent:@".claude.json"];
     struct stat st;
     NSArray *key=nil;
@@ -236,9 +237,16 @@ static NSNumber *configuredWindow(NSString *home,NSString *model) {
             if(config || !key){
                 windows=object(object(object(config[@"cachedFeatureFlags"])[@"tengu_glimmering_blanket"])[@"windows"]);
                 stamp=key;
+                double changed=st.st_mtimespec.tv_sec+st.st_mtimespec.tv_nsec*1e-9;
+                if(windows.count){lastFull=windows;emptySince=0;}
+                else if(!key)lastFull=nil;
+                else emptySince=emptySince?MIN(emptySince,changed):changed;
             }
         }
         table=windows;
+        // Claude Code can empty the table for a few minutes and then refill it.
+        // Keep the last full table for an hour before trusting an empty one.
+        if(!table.count && lastFull && NSDate.date.timeIntervalSince1970-emptySince<3600)table=lastFull;
     }
     NSString *name=model.lowercaseString;
     NSNumber *size=capacity(table[name]);
