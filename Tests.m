@@ -448,6 +448,19 @@ static void testSessions(NSString *root) {
                    "INSERT INTO thread_items SELECT thread_id,'live','webSearch',NULL,3 FROM thread_turns;"
                    "INSERT INTO thread_items SELECT thread_id,'live','agentMessage',NULL,4 FROM thread_turns");
     REQUIRE([readRoster(root).codex.firstObject.toolCalls isEqual:@2]);
+    // The count is kept per turn and extended with new rows. Any rewrite recounts.
+    dbExec(history,@"INSERT INTO thread_items SELECT thread_id,'live','commandExecution',NULL,6 FROM thread_turns");
+    REQUIRE([readRoster(root).codex.firstObject.toolCalls isEqual:@3]);
+    dbExec(history,@"INSERT INTO thread_items SELECT thread_id,'live','imageView',NULL,5 FROM thread_turns");
+    REQUIRE([readRoster(root).codex.firstObject.toolCalls isEqual:@4]);
+    dbExec(history,@"DELETE FROM thread_items WHERE rollout_ordinal>=5");
+    REQUIRE([readRoster(root).codex.firstObject.toolCalls isEqual:@2]);
+    dbExec(history,@"INSERT INTO thread_items SELECT thread_id,'live','mcpToolCall',NULL,7 FROM thread_turns;"
+                   "DELETE FROM thread_items WHERE rollout_ordinal=3");
+    REQUIRE([readRoster(root).codex.firstObject.toolCalls isEqual:@2]);
+    dbExec(history,@"DELETE FROM thread_items WHERE rollout_ordinal=7;"
+                   "INSERT INTO thread_items SELECT thread_id,'live','webSearch',NULL,3 FROM thread_turns");
+    REQUIRE([readRoster(root).codex.firstObject.toolCalls isEqual:@2]);
     NSDictionary *needsApproval=@{@"type":@"active",@"activeFlags":@[@"waitingOnApproval"]};
     NSDictionary *needsAnswer=@{@"type":@"active",@"activeFlags":@[@"waitingOnUserInput"]};
     Roster *request=readRoster(root);

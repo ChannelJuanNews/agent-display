@@ -341,6 +341,34 @@ static NSSet<NSString *> *disconnectedTerminals(NSDictionary<NSString *,Terminal
     return gone;
 }
 
+// Tool calls in a Codex turn. last is @[turn, rows, max ordinal, count] from
+// the previous scan. Rows appended past the max extend the count; anything
+// else (a rewind, a row inserted out of order, a new turn) recounts.
+static NSNumber *toolCount(sqlite3_stmt *shape,sqlite3_stmt *calls,NSString *sid,NSString *turnID,NSArray *last,NSMutableDictionary *seen) {
+    if(!shape || !calls || !turnID.length)return nil;
+    sqlite3_reset(shape);
+    sqlite3_bind_text(shape,1,sid.UTF8String,-1,SQLITE_TRANSIENT);
+    sqlite3_bind_text(shape,2,turnID.UTF8String,-1,SQLITE_TRANSIENT);
+    if(sqlite3_step(shape)!=SQLITE_ROW)return nil;
+    sqlite3_int64 rows=sqlite3_column_int64(shape,0),top=sqlite3_column_int64(shape,1);
+    BOOL extend=last.count==4 && [last[0] isEqual:turnID] && rows>=[last[1] longLongValue] && top>=[last[2] longLongValue];
+    for(int pass=0;pass<2;pass++){
+        sqlite3_int64 after=extend?[last[2] longLongValue]:LLONG_MIN,base=extend?[last[3] longLongValue]:0;
+        sqlite3_reset(calls);
+        sqlite3_bind_text(calls,1,sid.UTF8String,-1,SQLITE_TRANSIENT);
+        sqlite3_bind_text(calls,2,turnID.UTF8String,-1,SQLITE_TRANSIENT);
+        sqlite3_bind_int64(calls,3,after);
+        if(sqlite3_step(calls)!=SQLITE_ROW)return nil;
+        sqlite3_int64 fresh=sqlite3_column_int64(calls,0),tools=(sqlite3_int64)sqlite3_column_double(calls,1);
+        // The new rows must account for all the growth, or something older changed.
+        if(extend && [last[1] longLongValue]+fresh!=rows){extend=NO;continue;}
+        NSNumber *count=@(base+tools);
+        seen[sid]=@[turnID,@(extend?[last[1] longLongValue]+fresh:fresh),@(top),count];
+        return count;
+    }
+    return nil;
+}
+
 static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous,Roster *next) {
     NSString *dir=[root stringByAppendingPathComponent:@".codex"];
     NSString *locks=[dir stringByAppendingPathComponent:@"thread-writer-locks"];
@@ -409,12 +437,19 @@ static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous
     sqlite3_stmt *meta=statement(state,"SELECT cwd,name,agent_nickname,created_at,updated_at,source,model FROM threads WHERE id=?1");
     // Older schemas may lack this column. Keep status and labels independent.
     sqlite3_stmt *path=statement(state,"SELECT rollout_path FROM threads WHERE id=?1");
-    sqlite3_stmt *turn=statement(history,"SELECT status,started_at,completed_at FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1");
+    sqlite3_stmt *turn=statement(history,"SELECT status,started_at,completed_at,turn_id FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1");
+    // item_type sits after the large item_json column and has no index, so
+    // reading it walks each row's overflow pages. Count each row once: the
+    // shape query uses only the index, and calls reads rows past an ordinal.
+    sqlite3_stmt *shape=statement(history,
+        "SELECT count(*),max(rollout_ordinal) FROM thread_items WHERE thread_id=?1 AND turn_id=?2");
     sqlite3_stmt *calls=statement(history,
-        "SELECT count(*) FROM thread_items WHERE thread_id=?1 AND turn_id="
-        "(SELECT turn_id FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1) "
-        "AND item_type IN ('commandExecution','fileChange','mcpToolCall','dynamicToolCall',"
-        "'collabAgentToolCall','webSearch','imageView','imageGeneration','sleep')");
+        "SELECT count(*),total(item_type IN ('commandExecution','fileChange','mcpToolCall','dynamicToolCall',"
+        "'collabAgentToolCall','webSearch','imageView','imageGeneration','sleep')) "
+        "FROM thread_items WHERE thread_id=?1 AND turn_id=?2 AND rollout_ordinal>?3");
+    static NSMutableDictionary *tally;
+    if(!tally)tally=[NSMutableDictionary dictionary];
+    NSMutableDictionary *seen=[NSMutableDictionary dictionary];
     // The activity query never selects a message body or command string.
     sqlite3_stmt *activity=statement(history,
         "SELECT item_type,completed_at_ms FROM thread_items WHERE thread_id=?1 AND turn_id="
@@ -448,10 +483,8 @@ static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous
                 s.phase=codexPhase(col(turn,0));
                 if(s.phase==Waiting)s.need=inputNeed(col(turn,0));
                 s.since=sqlite3_column_double(turn,2)?:sqlite3_column_double(turn,1)?:s.since;
-                if(calls){
-                    bindKey(calls,sid);
-                    if(sqlite3_step(calls)==SQLITE_ROW)s.toolCalls=@(sqlite3_column_int64(calls,0));
-                }
+                NSNumber *count=toolCount(shape,calls,sid,col(turn,3),tally[sid]?:@[],seen);
+                if(count)s.toolCalls=count;
             }
         }
         if(s.phase==Working && activity){
@@ -467,7 +500,9 @@ static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous
         }
         [result addObject:s];
     }
+    [tally setDictionary:seen];
     sqlite3_finalize(path);
+    sqlite3_finalize(shape);
     sqlite3_finalize(calls);
     sqlite3_finalize(activity);
     sqlite3_finalize(meta);sqlite3_finalize(turn);
