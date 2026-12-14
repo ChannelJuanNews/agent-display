@@ -1,8 +1,24 @@
 #import <Foundation/Foundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <sys/stat.h>
 #import <unistd.h>
+
+static inline NSData *digest(const void *bytes,NSUInteger length){
+    unsigned char hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(bytes,(CC_LONG)length,hash);
+    return [NSData dataWithBytes:hash length:sizeof hash];
+}
+
+// Check the beginning and old end of an append-only log. Keep only the hash.
+static inline NSData *logFingerprint(int fd,off_t size){
+    uint8_t bytes[8192];
+    size_t first=MIN(size,4096),last=MIN(size-(off_t)first,4096);
+    if(pread(fd,bytes,first,0)!=(ssize_t)first ||
+       pread(fd,bytes+first,last,size-last)!=(ssize_t)last)return nil;
+    return digest(bytes,first+last);
+}
 
 // Both scanners use owner-only, replaceable files under the app's cache folder.
 static inline BOOL privateCacheDirectory(NSString *path) {

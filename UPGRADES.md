@@ -4,10 +4,21 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-2. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+1. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-14 · Recover context readings in long Claude sessions
+
+A synthetic 9 MiB tool result hid a valid token reading on the previous build. A large assistant record could also leave the display on an older count. The context reader now scans backward in fixed blocks, going beyond the usual 8 MiB only when Claude usage is missing. It reduces large record payloads before decoding metadata. Compactions supersede older usage. The tool counter retains its 8 MiB limit and marks incomplete counts.
+
+A prior deep reading can be reused after an append when the file identity, boundary samples and record separator match. A partial line that gains its closing bytes forces another read. This uses memory only and shares the existing log fingerprint helper with the cost reader.
+
+The new tests cover distant readings, large strings, arrays, metadata after content, compaction, escaped quotes at block boundaries, interrupted appends, foreign sessions, rewrites and replacement. The core suite passed AddressSanitizer and UndefinedBehaviorSanitizer. All 160 sampled points from four local Claude logs matched the earlier reader for usage, limits, tool counts and partial flags. The reference PNGs were unchanged.
+
+On a synthetic log with a 128 MiB result, five uncached reads took 26 to 282 ms. The median was 27 ms. Across 65 small appends, the median was 0.55 ms. Those figures measure context lookup only.
+
+Local `main` advanced to the PR #16 merge and the merged branch was removed locally and on GitHub.
 
 ### 2026-12-13 · Resume token-cost calculations on restart
 

@@ -164,6 +164,117 @@ static void testContext(NSString *root) {
     REQUIRE(claudeContext(root,moved).toolCalls.integerValue==2);
     puts("PASS  Claude calls • count unique tools, ignore results, preserve across compaction and reset at new prompt");
 }
+// Keep the fixture itself small in memory, even for a multi-megabyte JSON string.
+static void appendLargeRow(NSString *file,NSString *start,NSUInteger blocks,NSString *end) {
+    NSFileHandle *out=[NSFileHandle fileHandleForWritingAtPath:file];
+    REQUIRE(out);
+    [out seekToEndOfFile];
+    [out writeData:[start dataUsingEncoding:NSUTF8StringEncoding]];
+    NSData *chunk=[[@"z" stringByPaddingToLength:32768 withString:@"z" startingAtIndex:0]
+                   dataUsingEncoding:NSUTF8StringEncoding];
+    for(NSUInteger i=0;i<blocks;i++)[out writeData:chunk];
+    [out writeData:[end dataUsingEncoding:NSUTF8StringEncoding]];
+    [out closeFile];
+}
+static void testLongClaudeContext(NSString *root) {
+    NSString *sid=NSUUID.UUID.UUIDString;
+    NSString *file=[root stringByAppendingFormat:@"/.claude/projects/-tmp-atlas-ios/%@.jsonl",sid];
+    NSDictionary *registry=@{@"sessionId":sid,@"cwd":@"/tmp/atlas_ios"};
+    save(file,claudeUsage(@"claude-fable-5-2",@10));
+    appendLargeRow(file,@"\n{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"",
+                   289,@"\"}]}}");
+    append(file,@{@"type":@"assistant",@"message":@{@"content":@[@{@"type":@"tool_use",@"id":@"recent"}]}});
+    ContextUsage *c=claudeContext(root,registry);
+    REQUIRE(c.used.integerValue==183842 && c.window.integerValue==1000000);
+    REQUIRE(c.partialTools && c.toolCalls.integerValue==1);
+    append(file,@{@"type":@"system",@"subtype":@"compact_boundary",@"compactMetadata":@{@"postTokens":@15352}});
+    c=claudeContext(root,registry);
+    REQUIRE(c.used.integerValue==15352 && c.window.integerValue==1000000);
+    append(file,@{@"type":@"system",@"subtype":@"compact_boundary"});
+    c=claudeContext(root,registry);
+    REQUIRE(!c.used && c.window.integerValue==1000000);
+
+    // The latest usage must win even when it follows a huge message body.
+    append(file,@{@"type":@"user",@"promptId":@"fresh"});
+    appendLargeRow(file,@"\n{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"content\":[{\"text\":\"",
+                   40,@"\\\"quoted\\\"\",\"type\":\"text\"},{\"type\":\"tool_use\",\"id\":\"t1\"}],"
+                   "\"usage\":{\"input_tokens\":2000,\"cache_read_input_tokens\":300,\"cache_creation_input_tokens\":20}}}");
+    c=claudeContext(root,registry);
+    REQUIRE(c.used.integerValue==2320 && c.window.integerValue==200000);
+    REQUIRE(!c.partialTools && c.toolCalls.integerValue==1);
+    // Shape and session identity matter even when the type comes at the end.
+    appendLargeRow(file,@"\n{\"padding\":\"",33,@"\",\"type\":\"assistant\",\"isSidechain\":true,\"message\":{\"usage\":{\"input_tokens\":7}}}");
+    REQUIRE(claudeContext(root,registry).used.integerValue==2320);
+    appendLargeRow(file,@"\n{\"padding\":\"",268,@"\",\"type\":\"assistant\",\"contextWindowSize\":350000,"
+                   "\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":6789}}");
+    REQUIRE(claudeContext(root,registry).used.integerValue==2320);
+    appendLargeRow(file,@"}",0,@"");
+    c=claudeContext(root,registry);
+    REQUIRE(c.used.integerValue==6789 && c.window.integerValue==350000);
+    // A tool's input can itself be a large array rather than a long string.
+    append(file,@{@"type":@"user",@"promptId":@"next"});
+    NSString *numbers=[@"1," stringByPaddingToLength:1200000 withString:@"1," startingAtIndex:0];
+    appendLargeRow(file,@"\n{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5-5\","
+        "\"content\":[{\"type\":\"tool_use\",\"input\":{\"data\":[",0,
+        [numbers stringByAppendingString:@"0]},\"id\":\"after-data\"}],\"usage\":{\"input_tokens\":25000}}}"]);
+    c=claudeContext(root,registry);
+    REQUIRE(c.used.integerValue==25000 && c.toolCalls.integerValue==1 && !c.partialTools);
+    puts("PASS  Long Claude logs • distant usage, compaction, large replies, tools, sidechains and partial writes");
+
+    // Put an escape at the very end of a 32 KiB block. The apparent JSON
+    // inside the string must not close the real record or override its usage.
+    NSString *prefix=[@"{\"data\":\"" stringByPaddingToLength:32767 withString:@"x" startingAtIndex:0];
+    appendLargeRow(file, [@"\n" stringByAppendingString:prefix],33,
+        @"\\\"}] {\\\"type\\\":\\\"compact_boundary\\\"}\",\"type\":\"assistant\","
+        "\"message\":{\"model\":\"claude-sonnet-4-6[1m]\",\"usage\":{\"input_tokens\":31001}}}");
+    c=claudeContext(root,registry);
+    REQUIRE(c.used.integerValue==31001 && c.window.integerValue==1000000);
+    appendLargeRow(file,@"\n{\"type\":\"assistant\",\"body\":\"",34,
+        @"\",\"sessionId\":\"other-session\",\"message\":{\"usage\":{\"input_tokens\":1}}}");
+    REQUIRE(claudeContext(root,registry).used.integerValue==31001);
+    appendLargeRow(file,@"\n{\"type\":\"system\",\"data\":\"",34,
+        @"\",\"subtype\":\"compact_boundary\",\"compactMetadata\":{\"postTokens\":1024}}");
+    c=claudeContext(root,registry);
+    REQUIRE(c.used.integerValue==1024 && c.window.integerValue==1000000);
+
+    // Thousands of small blocks can exceed the retained metadata budget.
+    // Keep the latest usage and report only a lower bound for visible tools.
+    NSString *part=@"{\"type\":\"text\",\"text\":\"body\"},";
+    NSString *blocks=[@"" stringByPaddingToLength:part.length*40000 withString:part startingAtIndex:0];
+    append(file,@{@"type":@"user",@"promptId":@"many"});
+    appendLargeRow(file,@"\n{\"type\":\"assistant\",\"message\":{\"content\":[",0,
+        [blocks stringByAppendingString:@"{\"type\":\"tool_use\",\"id\":\"hidden\"}],"
+        "\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":42000}}}"]);
+    append(file,@{@"type":@"assistant",@"message":@{@"content":@[@{@"type":@"tool_use",@"id":@"visible"}]}});
+    c=claudeContext(root,registry);
+    REQUIRE(c.used.integerValue==42000 && c.partialTools && c.toolCalls.integerValue==1);
+
+    // Cross the tail boundary with many ordinary lines, then replace the file.
+    save(file,claudeUsage(@"claude-fable-5-2",@50));
+    NSString *padding=[@"p" stringByPaddingToLength:32720 withString:@"p" startingAtIndex:0];
+    NSData *progress=[[NSString stringWithFormat:@"\n{\"type\":\"progress\",\"data\":\"%@\"}",padding] dataUsingEncoding:NSUTF8StringEncoding];
+    NSFileHandle *out=[NSFileHandle fileHandleForWritingAtPath:file];
+    [out seekToEndOfFile];
+    for(int i=0;i<270;i++)[out writeData:progress];
+    [out closeFile];
+    REQUIRE(claudeContext(root,registry).used.integerValue==183882);
+    append(file,@{@"type":@"progress"});
+    REQUIRE(claudeContext(root,registry).used.integerValue==183882);
+    // A rewrite can grow the same inode. The prior end still matches here,
+    // but the beginning changed, so the distant reading must be recomputed.
+    out=[NSFileHandle fileHandleForWritingAtPath:file];
+    [out writeData:[NSJSONSerialization dataWithJSONObject:claudeUsage(@"claude-fable-5-2",@51) options:0 error:nil]];
+    [out closeFile];
+    append(file,@{@"type":@"progress"});
+    REQUIRE(claudeContext(root,registry).used.integerValue==183883);
+    append(file,claudeUsage(@"claude-sonnet-4-6",@65));
+    c=claudeContext(root,registry);
+    REQUIRE(c.used.integerValue==183897 && c.window.integerValue==200000);
+    save(file,@{@"type":@"user",@"promptId":@"replacement"});
+    REQUIRE(!claudeContext(root,registry).used);
+    puts("PASS  Claude boundaries • escaped quotes, session filters, large compaction, appends, rewrite and replacement");
+}
+
 // Each check execs a clean copy so a previous in-memory window cannot help.
 static void expectWindowAtLaunch(NSString *home,NSString *sid,int expected) {
     NSString *exe=NSBundle.mainBundle.executablePath;
@@ -1216,6 +1327,7 @@ int main(int argc,const char **argv) {
     @autoreleasepool{
         NSString *root=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         testContext(root);
+        testLongClaudeContext(root);
         testWindowRestart(root);
         testMovedClaudeLog(root);
         testCosts(root);
