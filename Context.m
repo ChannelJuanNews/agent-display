@@ -14,6 +14,9 @@ static NSString *digits(NSNumber *n) {
 @property(readwrite,copy) NSString *sourceFile;
 @property(readwrite) NSNumber *toolCalls;
 @property(readwrite) BOOL partialTools;
+// Claude only: the model behind the reading, and whether its log named a size.
+@property(copy) NSString *model, *requestedModel;
+@property BOOL explicitWindow;
 @end
 
 @implementation ContextUsage
@@ -41,10 +44,19 @@ static NSNumber *capacity(id v) {
     return n.integerValue>0?n:nil;
 }
 
+static NSNumber *explicitWindow(NSDictionary *row, NSDictionary *msg) {
+    return capacity(row[@"contextWindowSize"])?:capacity(msg[@"context_window_size"]);
+}
+
+static BOOL asksFor1M(NSString *model, NSString *requested) {
+    return [model.lowercaseString containsString:@"[1m]"] || [requested.lowercaseString containsString:@"[1m]"];
+}
+
 // Claude Code's native 1M families and the older opt-in [1m] variants.
 // https://code.claude.com/docs/en/model-config#extended-context
+// claudeContext may narrow this with the window Claude Code itself applies.
 static NSNumber *claudeWindow(NSDictionary *row, NSDictionary *msg) {
-    NSNumber *size=capacity(row[@"contextWindowSize"])?:capacity(msg[@"context_window_size"]);
+    NSNumber *size=explicitWindow(row,msg);
     if(size)return size;
     NSString *model=string(msg[@"model"]).lowercaseString;
     NSString *requested=string(row[@"requestedModel"]).lowercaseString;
@@ -157,6 +169,9 @@ static ContextUsage *readTail(int fd,off_t length,BOOL codex,NSString *sid) {
                 // Same three inputs as Claude Code's status line. Output is separate.
                 NSNumber *used=@(input.integerValue+reads.integerValue+writes.integerValue);
                 reading=[[ContextUsage alloc] initWithUsed:compacted?after:used window:claudeWindow(row,msg)];
+                reading.model=string(msg[@"model"]);
+                reading.requestedModel=string(row[@"requestedModel"]);
+                reading.explicitWindow=explicitWindow(row,msg)!=nil;
                 if(foundPrompt)break;
             }
         }
@@ -200,6 +215,45 @@ ContextUsage *codexContext(NSString *home,NSString *sid,NSString *rollout) {
     return snapshot(rollout,sid,YES);
 }
 
+// Claude Code caches the working window it gives each model in ~/.claude.json,
+// and it can be smaller than the model's capacity (400K for the 1M families
+// since late 2026). Auto-compaction follows that window, so the bar should too.
+static NSNumber *configuredWindow(NSString *home,NSString *model) {
+    if(!model.length)return nil;
+    static NSDictionary *windows;
+    static NSArray *stamp;
+    NSString *file=[home stringByAppendingPathComponent:@".claude.json"];
+    struct stat st;
+    NSArray *key=nil;
+    if(!stat(file.fileSystemRepresentation,&st) && S_ISREG(st.st_mode) && st.st_uid==getuid() && st.st_size<=32*1024*1024)
+        key=@[file,@(st.st_ino),@(st.st_size),@(st.st_mtimespec.tv_sec),@(st.st_mtimespec.tv_nsec)];
+    NSDictionary *table;
+    @synchronized(NSProcessInfo.processInfo){
+        if(![key isEqual:stamp]){
+            NSData *data=key?[NSData dataWithContentsOfFile:file]:nil;
+            NSDictionary *config=data?object([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]):nil;
+            // Keep the last good table while Claude Code rewrites the file.
+            if(config || !key){
+                windows=object(object(object(config[@"cachedFeatureFlags"])[@"tengu_glimmering_blanket"])[@"windows"]);
+                stamp=key;
+            }
+        }
+        table=windows;
+    }
+    NSString *name=model.lowercaseString;
+    NSNumber *size=capacity(table[name]);
+    if(size)return size;
+    // Dated IDs such as claude-opus-5-5-20261101 take their family's entry.
+    NSUInteger best=0;
+    for(NSString *family in table){
+        if(![family isKindOfClass:NSString.class] || family.length<=best)continue;
+        if([name hasPrefix:[family.lowercaseString stringByAppendingString:@"-"]] && capacity(table[family])){
+            best=family.length;size=capacity(table[family]);
+        }
+    }
+    return size;
+}
+
 ContextUsage *claudeContext(NSString *home,NSDictionary *registry) {
     NSString *sid=string(registry[@"sessionId"]);
     if(![[NSUUID alloc] initWithUUIDString:sid])return nil;
@@ -221,7 +275,9 @@ ContextUsage *claudeContext(NSString *home,NSDictionary *registry) {
     if(![path.stringByResolvingSymlinksInPath hasPrefix:prefix])return nil;
     ContextUsage *reading=snapshot(path,sid,NO);
     NSNumber *override=capacity(registry[@"contextWindowSize"])?:capacity(registry[@"context_window_size"]);
-    if(override){
+    if(!override && reading.model.length && !reading.explicitWindow && !asksFor1M(reading.model,reading.requestedModel))
+        override=configuredWindow(home,reading.model);
+    if(override && ![override isEqual:reading.window]){
         ContextUsage *adjusted=[[ContextUsage alloc] initWithUsed:reading.used window:override];
         adjusted.sourceFile=reading.sourceFile;
         adjusted.toolCalls=reading.toolCalls;adjusted.partialTools=reading.partialTools;
