@@ -4,16 +4,27 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Investigate missing active Codex threads.** An active thread sharing a project with another thread was missing from the panel. The server held three thread locks while two terminal clients were running. Check how to distinguish a thread resumed in another client from a stale lock after a terminal closes. Keep the terminal exit tests passing.
-2. **Features: today's cost on the board.** The menu shows today's estimated cost across open sessions. A small header figure could show it on the panel too, if there's room next to the clock. That's a layout change, so ask first.
-3. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
-4. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
-5. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
-6. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
-7. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-8. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+1. **Features: today's cost on the board.** The menu shows today's estimated cost across open sessions. A small header figure could show it on the panel too, if there's room next to the clock. That's a layout change, so ask first.
+2. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
+3. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
+4. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
+5. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
+6. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
+7. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Restore Codex threads resumed from another client
+
+A thread originally opened in a terminal kept its terminal label when it resumed from a phone. The scanner matched one terminal to one thread and hid the other active thread in the same project.
+
+The scanner now compares the creation time of the held writer lock with the last terminal marker. When the marker predates that lock by more than the three-second launch allowance, a turn starting in the lock’s creation second or later makes the thread visible independently. A new terminal attachment restores normal process tracking. This uses metadata the scanner already reads. Reusing the same lock or switching clients within the launch allowance can still be ambiguous.
+
+Changes are in `Agents.m`, `Tests.m`, `README.md`, `docs/guide.md` and `UPGRADES.md`. After PR #10 merged, local `main` advanced to the merge and the merged branch was deleted locally and on GitHub.
+
+The regression test failed on the merged build. It now covers a stale turn, an unavailable state database, two threads sharing a project, a cold scan, a pending approval, archiving, releasing the writer, returning to a terminal and killing it. All 22 local checks passed, including the offline review. The core suite also passed AddressSanitizer and UndefinedBehaviorSanitizer. The build, signature check and preview passed. Reference PNGs were byte-identical.
+
+On the same local data, the two scanners returned two and three Codex sessions respectively. The existing sessions kept their tool counts, context and costs. The USB panel acknowledged a frame with the restored card and zero faults. Live captures remain local.
 
 ### 2026-12-13 · Add a lower frame rate option
 

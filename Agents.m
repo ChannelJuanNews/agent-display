@@ -19,7 +19,8 @@
 @interface TerminalThread : NSObject
 @property(copy) NSString *key;
 @property(copy) NSArray<NSNumber *> *directory;
-@property NSTimeInterval firstSeen, attached;
+@property NSTimeInterval firstSeen, attached, writerCreated;
+@property BOOL needsNewTurn;
 @property TerminalClient *owner;
 @end
 @implementation TerminalThread @end
@@ -289,6 +290,9 @@ static NSArray<TerminalClient *> *codexClients(NSSet<NSNumber *> *claimed) {
     }];
 }
 
+// Allow the same startup skew for matching terminals and their marker files.
+static const NSTimeInterval terminalLaunchWindow=3;
+
 static NSSet<NSString *> *disconnectedTerminals(NSDictionary<NSString *,TerminalThread *> *threads,
                                               Roster *previous,NSMutableArray *issues) {
     if (!threads.count) return [NSSet set];
@@ -297,7 +301,7 @@ static NSSet<NSString *> *disconnectedTerminals(NSDictionary<NSString *,Terminal
     NSMutableSet *gone=[NSMutableSet set];
     for (TerminalThread *t in threads.allValues) {
         TerminalThread *old=previous.terminals[t.key];
-        if (!old.owner || old.attached!=t.attached) {
+        if (!old.owner || old.writerCreated!=t.writerCreated || old.attached!=t.attached) {
             [unbound addObject:t];
             continue;
         }
@@ -327,7 +331,7 @@ static NSSet<NSString *> *disconnectedTerminals(NSDictionary<NSString *,Terminal
                 if (c.started>t.attached) continue;
                 if (!pass && ![t.directory isEqual:c.directory]) continue;
                 double delta=(c.started<=t.firstSeen?t.firstSeen:t.attached)-c.started;
-                if (pass && delta>3) continue;
+                if (pass && delta>terminalLaunchWindow) continue;
                 if (pass && best) { best=nil; break; }
                 if (delta<nearest) { best=t; nearest=delta; }
             }
@@ -375,7 +379,7 @@ static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous
     NSError *err=nil;
     NSArray *files=[NSFileManager.defaultManager contentsOfDirectoryAtPath:locks error:&err];
     if (!files && err.code!=NSFileReadNoSuchFileError) [issues addObject:@"Codex unavailable"];
-    NSMutableDictionary<NSString *,NSNumber *> *live=[NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *,TerminalThread *> *live=[NSMutableDictionary dictionary];
     for (NSString *file in files) {
         NSString *sid=file.stringByDeletingPathExtension;
         if (![file.pathExtension isEqual:@"lock"] || ![[NSUUID alloc] initWithUUIDString:sid]) continue;
@@ -384,8 +388,13 @@ static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous
         // A stale file is harmless. Only include threads with an actual writer.
         struct stat st;
         if (!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_uid==getuid() &&
-            flock(fd,LOCK_SH|LOCK_NB)<0 && errno==EWOULDBLOCK)
-            live[sid]=@(seconds(st.st_mtimespec));
+            flock(fd,LOCK_SH|LOCK_NB)<0 && errno==EWOULDBLOCK) {
+            TerminalThread *t=[TerminalThread new];
+            t.key=sid;
+            t.writerCreated=seconds(st.st_birthtimespec);
+            t.attached=seconds(st.st_mtimespec);
+            live[sid]=t;
+        }
         close(fd);
     }
     if (!live.count) return @[];
@@ -406,6 +415,17 @@ static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous
                 continue;
             }
         }
+        struct stat mark;
+        BOOL marked=!lstat([markers stringByAppendingPathComponent:sid].fileSystemRepresentation,&mark) &&
+                    S_ISREG(mark.st_mode) && mark.st_uid==getuid();
+        TerminalThread *t=live[sid];
+        // A thread keeps its original codex-tui label when resumed from another
+        // client. An old marker must not claim a sibling's terminal. Require a
+        // turn under the new writer before showing the card without a terminal.
+        if (marked && seconds(mark.st_mtimespec)+terminalLaunchWindow<t.writerCreated) {
+            t.needsNewTurn=YES;
+            continue;
+        }
         if (origin) bindKey(origin,sid);
         if (!origin || sqlite3_step(origin)!=SQLITE_ROW) {
             // A temporarily unavailable database must not bring a closed
@@ -414,18 +434,12 @@ static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous
             if (old.owner) terminals[sid]=old;
             continue;
         }
-        struct stat mark;
-        BOOL marked=!lstat([markers stringByAppendingPathComponent:sid].fileSystemRepresentation,&mark) &&
-                    S_ISREG(mark.st_mode) && mark.st_uid==getuid();
         if (!marked && ![col(origin,1) isEqual:@"codex-tui"]) continue;
-        TerminalThread *t=[TerminalThread new];
-        t.key=sid;
         // Use directory identity, so aliases like /var and /private/var agree.
         struct stat cwd;
         NSString *path=col(origin,0);
         if (path.isAbsolutePath && stat(path.fileSystemRepresentation,&cwd)==0 && S_ISDIR(cwd.st_mode))
             t.directory=@[@((uint32_t)cwd.st_dev),@(cwd.st_ino)];
-        t.attached=live[sid].doubleValue;
         if (marked) t.attached=MAX(t.attached,seconds(mark.st_mtimespec));
         t.firstSeen=marked?seconds(mark.st_birthtimespec):t.attached;
         terminals[sid]=t;
@@ -462,6 +476,12 @@ static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous
     NSMutableArray *result=[NSMutableArray array];
     for (NSString *sid in live) {
         if ([gone containsObject:sid]) continue;
+        if (turn) bindKey(turn,sid);
+        BOOL hasTurn=turn && sqlite3_step(turn)==SQLITE_ROW;
+        // Turn start has whole-second precision. Updating a retained lock's
+        // mtime after a terminal exits cannot establish a new writer.
+        TerminalThread *t=live[sid];
+        if (t.needsNewTurn && (!hasTurn || sqlite3_column_double(turn,1)<floor(t.writerCreated))) continue;
         Session *s=[Session new];s.codex=YES;s.key=sid;
         s.tag=[sid substringWithRange:NSMakeRange(4,4)].uppercaseString;
         s.label=@"Codex";
@@ -477,15 +497,12 @@ static NSArray *readCodex(NSString *root,NSMutableArray *issues,Roster *previous
                 s.since=sqlite3_column_double(meta,4);
             }
         }
-        if (turn) {
-            bindKey(turn,sid);
-            if (sqlite3_step(turn)==SQLITE_ROW) {
-                s.phase=codexPhase(col(turn,0));
-                if(s.phase==Waiting)s.need=inputNeed(col(turn,0));
-                s.since=sqlite3_column_double(turn,2)?:sqlite3_column_double(turn,1)?:s.since;
-                NSNumber *count=toolCount(shape,calls,sid,col(turn,3),tally[sid]?:@[],seen);
-                if(count)s.toolCalls=count;
-            }
+        if (hasTurn) {
+            s.phase=codexPhase(col(turn,0));
+            if(s.phase==Waiting)s.need=inputNeed(col(turn,0));
+            s.since=sqlite3_column_double(turn,2)?:sqlite3_column_double(turn,1)?:s.since;
+            NSNumber *count=toolCount(shape,calls,sid,col(turn,3),tally[sid]?:@[],seen);
+            if(count)s.toolCalls=count;
         }
         if(s.phase==Working && activity){
             bindKey(activity,sid);

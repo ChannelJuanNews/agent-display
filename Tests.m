@@ -3,6 +3,7 @@
 #import "Board.h"
 #import "CodexMonitor.h"
 #import <sys/file.h>
+#import <sys/stat.h>
 #import <sys/time.h>
 #import <sys/wait.h>
 #import <unistd.h>
@@ -680,6 +681,76 @@ static void testTerminalExits(NSString *root) {
     puts("PASS  Claude terminals • SIGKILL clears waiting alert before reaping, even with registry still present");
     puts("PASS  USB frames • single-agent and empty screens match byte-for-byte after exits");
 }
+static void testResumedCodex(NSString *root) {
+    NSString *exe=[root stringByAppendingPathComponent:@"codex"];
+    NSString *history=[root stringByAppendingPathComponent:@".codex/thread_history_1.sqlite"];
+    NSString *state=[root stringByAppendingPathComponent:@".codex/state_5.sqlite"];
+    NSString *markers=[root stringByAppendingPathComponent:@".codex/tui-thread-reference-capabilities"];
+    NSString *local=NSUUID.UUID.UUIDString,*remote=NSUUID.UUID.UUIDString;
+    NSString *oldMarker=[markers stringByAppendingPathComponent:remote];
+    REQUIRE([NSData.data writeToFile:oldMarker atomically:YES]);
+    time_t old=time(NULL)-3600;
+    struct timeval earlier[2]={{.tv_sec=old},{.tv_sec=old}};
+    REQUIRE(!utimes(oldMarker.fileSystemRepresentation,earlier));
+
+    // One terminal and a different, terminal-origin thread in the same folder.
+    // The latter was reopened by a client which did not refresh the TUI marker.
+    TestTerminal client=launchTerminal(root,exe);
+    int localFD=holdWriter(root,local,@"completed");
+    REQUIRE([NSData.data writeToFile:[markers stringByAppendingPathComponent:local] atomically:YES]);
+    Roster *one=readRoster(root);
+    REQUIRE(one.count==1 && [one.codex.firstObject.key isEqual:local]);
+    int remoteFD=holdWriter(root,remote,@"inProgress");
+    struct stat st;
+    REQUIRE(!fstat(remoteFD,&st));
+    long long opened=st.st_birthtimespec.tv_sec;
+    // The prior turn can still say inProgress. Its start predates this writer.
+    dbExec(history,[NSString stringWithFormat:@"UPDATE thread_turns SET started_at=%lld WHERE thread_id='%@'",opened-1,remote]);
+    REQUIRE(readRosterAfter(root,one).count==1 && readRoster(root).count==1);
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *offline=[state stringByAppendingString:@".offline"];
+    REQUIRE([fm moveItemAtPath:state toPath:offline error:nil]);
+    REQUIRE(readRosterAfter(root,one).count==1);
+    REQUIRE([fm moveItemAtPath:offline toPath:state error:nil]);
+    dbExec(history,[NSString stringWithFormat:@"INSERT INTO thread_turns VALUES('%@','inProgress',%lld,NULL,1,'new');"
+          "INSERT INTO thread_items VALUES('%@','new','commandExecution',NULL,0)",remote,opened,remote]);
+    Roster *both=readRosterAfter(root,one);
+    REQUIRE(both.count==2 && [both countFor:Working]==1 && [both countFor:Idle]==1);
+    REQUIRE([fixedFrame(both) isEqual:fixedFrame(readRoster(root))]);
+    Session *resumed=[both.codex.firstObject.key isEqual:remote]?both.codex.firstObject:both.codex.lastObject;
+    REQUIRE([resumed.key isEqual:remote] && [resumed.toolCalls isEqual:@1]);
+    applyCodexStatus(resumed,@{@"type":@"active",@"activeFlags":@[@"waitingOnApproval"]});
+    REQUIRE(observeTransitions(one,both,2000) && [both.waiting.firstObject.key isEqual:remote]);
+    exitTerminal(client,YES);
+    Roster *alone=readRosterAfter(root,both);
+    REQUIRE(alone.count==1 && [alone.codex.firstObject.key isEqual:remote]);
+    reapTerminal(client);
+    REQUIRE(readRoster(root).count==1);
+    dbExec(state,[NSString stringWithFormat:@"UPDATE threads SET archived=1 WHERE id='%@'",remote]);
+    REQUIRE(!readRosterAfter(root,alone).count);
+    dbExec(state,[NSString stringWithFormat:@"UPDATE threads SET archived=0 WHERE id='%@'",remote]);
+    dbExec(history,[NSString stringWithFormat:@"UPDATE thread_turns SET status='completed' WHERE thread_id='%@'",remote]);
+    Roster *idle=readRoster(root);
+    REQUIRE(idle.count==1 && [idle countFor:Idle]==1);
+    REQUIRE(!flock(remoteFD,LOCK_UN) && !readRosterAfter(root,idle).count);
+    REQUIRE(!flock(remoteFD,LOCK_EX|LOCK_NB));
+    // The same thread returns to a real terminal. When it exits the server
+    // still has its lock, and can even touch that file during an active turn.
+    TestTerminal back=launchTerminal(root,exe);
+    REQUIRE([NSData.data writeToFile:oldMarker atomically:YES]);
+    dbExec(history,[NSString stringWithFormat:@"UPDATE thread_turns SET status='inProgress' WHERE thread_id='%@'",remote]);
+    Roster *rebound=readRosterAfter(root,idle);
+    REQUIRE(rebound.count==1 && [rebound.codex.firstObject.key isEqual:remote]);
+    exitTerminal(back,YES);
+    REQUIRE(!readRosterAfter(root,rebound).count);
+    reapTerminal(back);
+    struct timeval later[2]={{.tv_sec=opened+60},{.tv_sec=opened+60}};
+    REQUIRE(!futimes(remoteFD,later) && !readRoster(root).count);
+    close(remoteFD);
+    REQUIRE(!readRosterAfter(root,alone).count);
+    close(localFD);
+    puts("PASS  Codex resumes • stale turn, same project, cold start, alert, archive, reattachment and exit");
+}
 int main(int argc,const char **argv) {
     if (argc==2 && !strcmp(argv[1],"--test-terminal")) {
         char c;
@@ -691,6 +762,7 @@ int main(int argc,const char **argv) {
         testCosts(root);
         testSessions(root);
         testTerminalExits(root);
+        testResumedCodex(root);
         testContextLevels();
         testBanners();
         REQUIRE([NSFileManager.defaultManager removeItemAtPath:root error:nil]);
