@@ -297,6 +297,15 @@ static void testSessions(NSString *root) {
     Roster *r=readRoster(root);
     REQUIRE(r.count==1 && r.claude.firstObject.phase==Idle);
     REQUIRE([r.claude.firstObject.label isEqual:@"Atlas iOS"]);
+    // Acronyms in a chosen name or folder keep their capitals.
+    NSMutableDictionary *named=[m mutableCopy];
+    named[@"name"]=@"QA2 SDK demo";named[@"nameSource"]=@"user";save(cp,named);
+    REQUIRE([readRoster(root).claude.firstObject.label isEqual:@"QA2 SDK Demo"]);
+    named[@"name"]=@"ORBIT TRAIL";save(cp,named);
+    REQUIRE([readRoster(root).claude.firstObject.label isEqual:@"Orbit Trail"]);
+    named[@"nameSource"]=@"auto";named[@"cwd"]=@"/tmp/SDK-kit";save(cp,named);
+    REQUIRE([readRoster(root).claude.firstObject.label isEqual:@"SDK Kit"]);
+    save(cp,m);
     REQUIRE(r.claude.firstObject.since==1797129032);
     REQUIRE(r.claude.firstObject.context.used.integerValue==183834);
     m[@"status"]=@"busy";save(cp,m);
