@@ -4,15 +4,28 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Features: today's cost on the board.** The menu shows today's estimated cost across open sessions. A small header figure could show it on the panel too, if there's room next to the clock. That's a layout change, so ask first.
-2. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
-3. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
-4. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
-5. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
-6. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-7. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+1. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
+2. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
+3. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
+4. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
+5. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
+6. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Show Antigravity Desktop and its workers
+
+The **Show Antigravity** menu option starts on and remembers its state. A purple section appears while the desktop app runs. Open projects show active worker counts, and attached workers get separate cards with their project, step count and state. A parent can be idle while a worker is busy. Antigravity contributes no dollar estimate because the local index lacks reliable token usage. The clock shows a partial estimate when other providers have priced usage.
+
+The scanner checks the main process, held conversation locks and selected summary fields. Tests cover startup, an idle index without SQLite sidecars, live updates, killed and historical workers, waiting states, reattachment to a new app process and the saved toggle. A full local run passed 25 checks. The core suite passed AddressSanitizer and UndefinedBehaviorSanitizer. Twenty layouts with up to 26 sessions matched the reference USB rotation. The two-provider examples stayed byte-identical to the daily-cost update.
+
+The locally signed build was verified with Antigravity Desktop 2.40.0. The panel showed the main session and three workers alongside both existing providers. Changes in working state and step counts reached the panel with zero USB faults. The first restart encountered macOS error -600 after the previous app exited. A fresh background launch succeeded. The repository uses only fictional session images.
+
+### 2026-12-13 · Show today's estimated cost on the panel
+
+**Est. today** shares the clock column with the time. The menu and the display use the same daily total across open sessions. Each card keeps its lifetime estimate. Missing prices mark the total with a plus sign. A dash means no session has a priced reading.
+
+The tests check both providers, session removal, amounts under a cent, missing data and partial estimates. Render comparisons keep the provider strip and approval banner unchanged when only the total changes. The example images use fictional data. Local `main` advanced to the PR #11 merge and the merged branch was deleted locally and on GitHub.
 
 ### 2026-12-13 · Restore Codex threads resumed from another client
 

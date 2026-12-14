@@ -15,7 +15,7 @@ int main(void){
         for(NSMenuItem *row in a.sessionMenu.itemArray) if([row.title containsString:@" — "])count++;
         EXPECT(count==a.listed.count);
         Session *demo=[Session new];
-        demo.codex=YES;demo.label=@"Demo";demo.tag=@"AB12";
+        demo.provider=ProviderCodex;demo.label=@"Demo";demo.tag=@"AB12";
         demo.context=[[ContextUsage alloc] initWithUsed:@232909 window:@258400];
         demo.cost=[[SessionCost alloc] initWithDollars:42.50 child:0 requests:15 partial:NO];
         a.listed=[Roster new];a.listed.codex=@[demo];
@@ -40,8 +40,14 @@ int main(void){
         demo.cost=[[SessionCost alloc] initWithDollars:42.50 child:0 requests:15 partial:NO];
         secondary.cost=nil;
         [a menuNeedsUpdate:a.costMenu];
-        EXPECT([a.costMenu.itemArray[1].title isEqual:@"Today so far: $0.00 USD across open sessions"]);
+        EXPECT([a.costMenu.itemArray[1].title isEqual:@"Today so far: $0.00+ USD across open sessions"]);
+        demo.cost=nil;
+        [a menuNeedsUpdate:a.costMenu];
+        EXPECT([a.costMenu.itemArray[1].title isEqual:@"Today so far: No estimate available"]);
         a.listed.claude=@[];
+        demo.cost=[[SessionCost alloc] initWithDollars:42.50 child:0 requests:15 partial:NO];
+        [a menuNeedsUpdate:a.costMenu];
+        EXPECT([a.costMenu.itemArray[1].title isEqual:@"Today so far: $0.00 USD across open sessions"]);
         demo.context=nil;
         [a menuNeedsUpdate:a.sessionMenu];
         EXPECT([a.sessionMenu.itemArray.lastObject.title containsString:@"Context unavailable"]);
@@ -61,10 +67,25 @@ int main(void){
         EXPECT(a.attention.hidden && !a.attention.title.length);
         EXPECT(a.sessionMenu.numberOfItems==1 && [a.sessionMenu.itemArray.lastObject.title isEqual:@"No open sessions"]);
         EXPECT(a.costMenu.numberOfItems==2 && [a.costMenu.itemArray.lastObject.title isEqual:@"No open sessions"]);
+        Session *worker=[Session new];worker.provider=ProviderAntigravity;worker.subagent=YES;
+        worker.label=@"Verifier";worker.project=@"Demo";worker.tag=@"D712";worker.steps=@19;worker.phase=Working;
+        a.listed.antigravity=@[worker];
+        [a menuNeedsUpdate:a.sessionMenu];[a menuNeedsUpdate:a.costMenu];
+        EXPECT([a.sessionMenu.itemArray.firstObject.title isEqual:@"Antigravity"]);
+        EXPECT([a.sessionMenu.itemArray.lastObject.title containsString:@"19 steps"] &&
+               [a.sessionMenu.itemArray.lastObject.title containsString:@"Demo"]);
+        EXPECT([a.costMenu.itemArray.lastObject.title containsString:@"excluded"]);
+        worker.phase=Waiting;worker.need=AnswerQuestion;
+        [a showRequests:a.listed.waiting fresh:NO];[a menuNeedsUpdate:a.sessionMenu];
+        EXPECT([a.attention.title containsString:@"Antigravity"] && [a.attention.title containsString:@"Answer question"]);
+        EXPECT([a.sessionMenu.itemArray.lastObject.title containsString:@"Antigravity"]);
         // Exercise the real menu actions with an isolated preference domain.
         NSString *suite=[@"com.juan.agent-display.tests." stringByAppendingString:NSUUID.UUID.UUIDString];
         NSUserDefaults *prefs=[[NSUserDefaults alloc] initWithSuiteName:suite];
         [a setupControls:prefs];
+        EXPECT(a.antigravityItem.state==NSControlStateValueOn && !a.hideAntigravity);
+        [a toggleAntigravity:nil];dispatch_sync(a.worker,^{});
+        EXPECT(a.antigravityItem.state==NSControlStateValueOff && a.hideAntigravity);
         [a toggleChime:nil];
         EXPECT(a.chimeItem.state==NSControlStateValueOn && [prefs boolForKey:@"inputChime"]);
         a.timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,a.worker);
@@ -79,6 +100,10 @@ int main(void){
         [reopened setupControls:[[NSUserDefaults alloc] initWithSuiteName:suite]];
         EXPECT(reopened.rateItem.state==NSControlStateValueOn && reopened.animationFPS==10);
         EXPECT(reopened.chimeItem.state==NSControlStateValueOn);
+        EXPECT(reopened.hideAntigravity && reopened.antigravityItem.state==NSControlStateValueOff);
+        [a toggleAntigravity:nil];dispatch_sync(a.worker,^{});
+        EXPECT(!a.hideAntigravity && ![prefs boolForKey:@"hideAntigravity"]);
+        puts("PASS • Antigravity menu, approval identity, daily exclusion and saved visibility");
         [a toggleTools:nil];dispatch_sync(a.worker,^{});
         EXPECT(a.hideTools && a.toolsItem.state==NSControlStateValueOff);
         [a toggleTools:nil];dispatch_sync(a.worker,^{});

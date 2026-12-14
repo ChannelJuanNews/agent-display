@@ -4,11 +4,12 @@
 
 ## Menu bar
 
-Open **Agent Display.app** to run the local Claude and Codex dashboard on the LIAN LI 8.8″ USB panel. The Mac menu bar shows a terminal icon when no one needs input and a bell with a count while requests are pending. The app runs until you quit it or log out. It installs no login item.
+Open **Agent Display.app** to run the local Claude, Codex and Antigravity dashboard on the LIAN LI 8.8″ USB panel. The Mac menu bar shows a terminal icon when no one needs input and a bell with a count while requests are pending. The app runs until you quit it or log out. It installs no login item.
 
 - **Open sessions** puts requests first, then lists the other sessions with status, context usage and tool calls.
 - **Estimated token costs** opens with **Today so far**, the estimated cost of requests made since local midnight across open sessions, then lists the estimated US dollar cost and request count for each open session. Claude totals also show the share from local subagent logs. Each request counts toward the day in its own log timestamp. Closing a session removes its share from today's total.
 - **Show tool calls** toggles the number of calls in each agent's current or last turn. Requests for input stay visible either way.
+- **Show Antigravity** includes the local desktop app, its open sessions and their current workers. It starts on. Switching it off stops Antigravity scans and removes its cards and alerts. The app remembers this choice.
 - **Chime when input is needed** plays a single sound when a request appears or changes kind. It starts off. The app remembers your selection.
 - **Pause updates** freezes the last frame and releases the USB connection. Resume to refresh the display.
 - **Reduce motion** slows the display to about one frame per second at either frame rate. Turn it off to resume the selected frame rate.
@@ -28,6 +29,7 @@ The yellow **Needs you** banner shows the provider, session name, terminal or th
 
 - For Codex, the display checks [runtime status](https://learn.chatgpt.com/docs/app-server#track-thread-status-changes) for `waitingOnApproval` and `waitingOnUserInput` over the local Unix socket at `~/.codex/app-server-control/app-server-control.sock`. It requests only thread metadata with `includeTurns: false`. It never subscribes to a thread, sends an answer or approves work. If the socket is unavailable, the display uses any explicit waiting states in the local history and warns that live Codex alerts are offline.
 - For Claude, the display uses the local session status and the [waiting reason](https://code.claude.com/docs/en/agent-view#list-sessions-as-json) when available. It uses a generic prompt if the reason is unavailable.
+- For Antigravity, only an explicit waiting status can trigger an alert. A prompt that the desktop app reports as running or idle may not show a banner.
 
 Alerts require a pending input signal. Ordinary idle time, long-running commands, and questions written in a completed chat reply do not trigger them. A request resolved between polls may never appear.
 
@@ -36,6 +38,8 @@ Alerts require a pending input signal. Ordinary idle time, long-running commands
 **Tool calls** counts actions in the active turn. The last value stays visible when work stops. A new turn starts a fresh count. Codex counts tool events such as commands, edits, searches, and image views. Claude counts distinct tool-use IDs since the latest prompt, excluding tool results and child conversations. A trailing `+` marks a lower bound if a long turn extends beyond the scan. A dash means the count is unavailable.
 
 ### Estimated token cost
+
+**Est. today** appears under the clock, including during alerts. It matches **Today so far** in the menu and covers all open sessions since local midnight. Closing a session removes its share. A `+` means some usage could not be priced or a session has no estimate. A dash means no session has a priced reading. A known zero is shown as `$0.00`.
 
 **API est.** shows what the tokens in the session's local history would cost at published standard API rates in USD. It includes earlier turns and survives compaction. This estimate is independent of your subscription, included credits, negotiated rates, priority or regional premiums, and account invoices. Tool services, searches and other non-token fees are excluded. A dash means there is no priced usage available. An amount ending in `+` includes only the part that could be priced.
 
@@ -47,6 +51,8 @@ The rate table in [Costs.m](../Costs.m) ships with the app. When updating it, co
 The first read streams the available logs of open sessions, then checks for appended data every scan. The cost reader keeps file offsets, response identifiers and subtotals in memory. Closing a session removes its in-memory tally. Reopening a session rebuilds it from the remaining logs.
 
 ### Reading the token display
+
+Antigravity cards show **Steps** and the parent project or number of active workers. Steps are the session index’s running count and may update in batches. The desktop index does not give the token totals needed for a reliable context bar or cost estimate. With Antigravity visible the daily amount ends in `+`, or shows a dash if no provider has a priced reading.
 
 **Tokens** shows the latest **used / window** counts for each session. The continuous bar below the numbers is the fraction used. For Codex it turns yellow at 85% and red at 95%. For Claude it turns yellow at 75% and red at 85%, because Claude Code auto-compacts at about 92% of its window and the bar should warn first.
 
@@ -60,6 +66,12 @@ The display checks for new data once per second. Counts change when an agent wri
 When you quit or kill a terminal agent, its card, alerts, and cost entry clear on the next successful scan, usually within a second. Leaving a terminal idle keeps the session visible. The display never stops an agent or changes its history.
 
 **Claude** reads `~/.claude/sessions` and checks the registered process ID, owner and start time. It ignores exit records and processes that have already exited, even when their registry file remains. A terminal number or process ID distinguishes duplicate names. Shell mode has its own label.
+
+**Antigravity Desktop** uses the main process identified by `~/Library/Application Support/Antigravity/SingletonLock`. Agent Display checks the owner, process name and liveness, so helper processes do not become cards. The purple section disappears when the main app exits. This integration targets the local Mac desktop app, tested with version 2.40.0.
+
+Held locks in `~/.gemini/antigravity/presence` identify open conversations. The scanner reads selected fields from `~/.gemini/antigravity/conversation_summaries.db` in read-only mode. It also accepts active top-level sessions updated since launch and includes their running or still-attached workers. Killed workers and old idle conversations are excluded. A worker can be working while the parent is idle. The display reads no conversation titles, previews, messages or raw summaries.
+
+If the index briefly becomes unavailable, the last good reading for that app launch can stay visible for up to four seconds. A single app card appears when no session is active or details are unavailable. Check the `antigravity` count and `showAntigravity` setting in `--status` for diagnostics.
 
 **Codex** can keep a thread locked in its shared server after the terminal closes. For terminal sessions the display matches the working directory and attachment times to a live Codex terminal, then tracks the process ID and launch time together. This keeps two terminals in the same project separate. It uses file timestamps under `~/.codex/tui-thread-reference-capabilities` when present. A resumed session can reappear when it attaches again. Background work may continue in the server after its terminal card disappears.
 

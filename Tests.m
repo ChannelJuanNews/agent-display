@@ -181,7 +181,7 @@ static NSDictionary *message(NSString *model,NSString *mid,NSNumber *input,NSNum
 static void testCosts(NSString *root){
     NSString *sid=NSUUID.UUID.UUIDString;
     Roster *r=[Roster new];
-    Session *s=[Session new];s.codex=YES;s.key=sid;s.model=@"gpt-6.3-astra";r.codex=@[s];
+    Session *s=[Session new];s.provider=ProviderCodex;s.key=sid;s.model=@"gpt-6.3-astra";r.codex=@[s];
     NSString *file=[root stringByAppendingFormat:@"/.codex/sessions/rollout-%@.jsonl",sid];
     save(file,@{@"type":@"turn_context",@"payload":@{@"model":s.model}});
     s.context=codexContext(root,sid,file);
@@ -250,7 +250,7 @@ static void testCosts(NSString *root){
     NSDictionary *(^at)(NSDictionary *,NSString *)=^NSDictionary *(NSDictionary *row,NSString *when){
         NSMutableDictionary *m=[row mutableCopy];m[@"timestamp"]=when;return m;};
     Session *day=[Session new];day.key=NSUUID.UUID.UUIDString;
-    Session *codexDay=[Session new];codexDay.codex=YES;codexDay.key=NSUUID.UUID.UUIDString;codexDay.model=@"gpt-6.3-astra";
+    Session *codexDay=[Session new];codexDay.provider=ProviderCodex;codexDay.key=NSUUID.UUID.UUIDString;codexDay.model=@"gpt-6.3-astra";
     Roster *daily=[Roster new];daily.claude=@[day];daily.codex=@[codexDay];
     NSString *dayLog=[root stringByAppendingFormat:@"/.claude/projects/-tmp-atlas-ios/%@.jsonl",day.key];
     save(dayLog,at(message(@"claude-fable-5-2",@"t1",@1000,@1000),now));
@@ -264,6 +264,11 @@ static void testCosts(NSString *root){
     updateTokenCosts(daily);
     REQUIRE(fabs(day.cost.dollars-.60)<1e-9 && fabs(day.cost.today-.20)<1e-9);
     REQUIRE(fabs(codexDay.cost.dollars-.70)<1e-9 && fabs(codexDay.cost.today-.70)<1e-9);
+    REQUIRE([todayCostText(daily) isEqual:@"$0.90"]);
+    daily.codex=@[];
+    REQUIRE([todayCostText(daily) isEqual:@"$0.20"]);
+    daily.claude=@[];
+    REQUIRE(!todayCostText(daily));
     puts("PASS  Today's cost • requests count toward their own local day, untimed requests only toward the total");
 }
 static NSArray *examples(BOOL codex,NSUInteger n) {
@@ -271,7 +276,7 @@ static NSArray *examples(BOOL codex,NSUInteger n) {
     NSArray *names=@[@"Agent Display",@"Service API",@"Atlas iOS",@"Dashboard Web",@"PCB",@"P&L",@"Atlas Web",@"An unusually long session name that needs trimming"];
     for (NSUInteger i=0;i<n;i++) {
         Session *s=[Session new];
-        s.codex=codex;
+        s.provider=codex?ProviderCodex:ProviderClaude;
         s.phase=(Phase)((i+(codex?3:1))%7);
         s.label=names[i%names.count];
         s.tag=[NSString stringWithFormat:codex?@"C%03lu":@"T%02lu",i];
@@ -303,12 +308,30 @@ static NSData *referenceFrame(CGImageRef img) {
     return data;
 }
 static double rotateSeconds,referenceSeconds;
-static void verifyRender(int clients,int claude,NSInteger frame) {
+static void verifyProviders(int clients,int claude,int antigravity,NSInteger frame) {
     Roster *r=[Roster new];r.claude=examples(NO,claude);r.codex=examples(YES,clients);
+    r.antigravity=examples(NO,antigravity);
+    if(antigravity){
+        for(NSArray *group in r.groups)for(Session *s in group){
+            s.phase=Working;s.need=NoInput;
+        }
+        for(Session *s in r.antigravity){
+            s.provider=ProviderAntigravity;s.context=nil;s.cost=nil;s.toolCalls=nil;s.steps=@218;
+            s.project=@"Atlas Web";s.subagent=s!=r.antigravity.firstObject;
+            s.key=s.tag=[NSString stringWithFormat:@"A%03lu",[r.antigravity indexOfObject:s]];
+        }
+        if(antigravity>12){
+            Session *last=r.antigravity.lastObject;
+            last.need=AnswerQuestion;last.phase=Waiting;
+            REQUIRE([r.waiting.firstObject.key isEqual:last.key]);
+        }
+        REQUIRE(clients+claude?[todayCostText(r) hasSuffix:@"+"]:!todayCostText(r));
+    }
     observeTransitions(nil,r,1797129032);
     CGImageRef screen=drawBoard(r,1797129032,frame);
     REQUIRE(screen && CGImageGetWidth(screen)==1920 && CGImageGetHeight(screen)==480);
-    NSString *file=[NSString stringWithFormat:@"build/sample-%d-%d-%ld.png",clients,claude,(long)frame];
+    NSString *file=antigravity?[NSString stringWithFormat:@"build/three-%d-%d-%d-%ld.png",clients,claude,antigravity,(long)frame]:
+        [NSString stringWithFormat:@"build/sample-%d-%d-%ld.png",clients,claude,(long)frame];
     REQUIRE([encodeFrame(screen,NO) writeToFile:file atomically:YES]);
     double t0=CFAbsoluteTimeGetCurrent();
     NSData *jpeg=encodeFrame(screen,YES);
@@ -325,9 +348,12 @@ static void verifyRender(int clients,int claude,NSInteger frame) {
     r.hideTools=YES;
     screen=drawBoard(r,1797129032,frame);
     REQUIRE(screen && encodeFrame(screen,YES).length<512000);
-    if(clients==2 && claude==3)
+    if(clients==2 && claude==3 && !antigravity)
         REQUIRE([encodeFrame(screen,NO) writeToFile:@"build/no-tools.png" atomically:YES]);
     CGImageRelease(screen);
+}
+static void verifyRender(int clients,int claude,NSInteger frame) {
+    verifyProviders(clients,claude,0,frame);
 }
 static NSData *banner(Roster *roster,double now,NSString *example) {
     CGImageRef board=drawBoard(roster,now,0);
@@ -337,12 +363,42 @@ static NSData *banner(Roster *roster,double now,NSString *example) {
     CGImageRelease(section);CGImageRelease(board);
     return data;
 }
+static NSData *headerSlice(Roster *r,int x,int y,int w,int h) {
+    CGImageRef frame=drawBoard(r,1797129032,0);
+    CGImageRef part=CGImageCreateWithImageInRect(frame,CGRectMake(x,y,w,h));
+    NSData *png=encodeFrame(part,NO);
+    CGImageRelease(part);CGImageRelease(frame);
+    return png;
+}
+static void testTodayHeader(void) {
+    Roster *r=[Roster new];r.codex=examples(YES,2);r.claude=examples(NO,1);
+    for(Session *s in r.codex){s.phase=Working;s.need=NoInput;}
+    Session *c=r.claude.firstObject;
+    REQUIRE([todayCostText(r) isEqual:@"$0.00"]);
+    NSData *before=headerSlice(r,1662,0,258,79);
+    NSData *providers=banner(r,1797129032,nil);
+    c.cost=[[SessionCost alloc] initWithDollars:2468.99 child:1 requests:42 partial:NO today:1432.71];
+    REQUIRE([todayCostText(r) isEqual:@"$1432.71"]);
+    NSData *after=headerSlice(r,1662,0,258,79);
+    REQUIRE(![before isEqual:after] && [providers isEqual:banner(r,1797129032,nil)]);
+    REQUIRE([c.cost.amount isEqual:@"$2468.99"]);
+    c.phase=Waiting;c.need=ReviewApproval;
+    NSData *alert=banner(r,1797129032,nil);
+    REQUIRE([after isEqual:headerSlice(r,1662,0,258,79)]);
+    c.cost=[[SessionCost alloc] initWithDollars:2500 child:0 requests:42 partial:YES today:.004];
+    REQUIRE([todayCostText(r) isEqual:@"<$0.01+"]);
+    REQUIRE([alert isEqual:banner(r,1797129032,nil)]);
+    REQUIRE(![after isEqual:headerSlice(r,1662,0,258,79)]);
+    r.codex=@[];c.cost=nil;
+    REQUIRE(!todayCostText(r));
+    puts("PASS  Daily header • lifetime totals stay separate, sub-cent and partial amounts, stable provider and alert areas");
+}
 static void testContextLevels(void) {
     // Claude warns before its auto-compaction near 92%; Codex keeps 85/95.
     Session *s=[Session new];
     long long cases[][3]={{0,74,0},{0,75,1},{0,84,1},{0,85,2},{0,93,2},{1,84,0},{1,85,1},{1,94,1},{1,95,2}};
     for(size_t i=0;i<sizeof cases/sizeof *cases;i++){
-        s.codex=cases[i][0];
+        s.provider=cases[i][0]?ProviderCodex:ProviderClaude;
         s.context=[[ContextUsage alloc] initWithUsed:@(cases[i][1]*4000) window:@400000];
         REQUIRE(contextLevel(s)==(int)cases[i][2]);
     }
@@ -751,6 +807,81 @@ static void testResumedCodex(NSString *root) {
     close(localFD);
     puts("PASS  Codex resumes • stale turn, same project, cold start, alert, archive, reattachment and exit");
 }
+static void testAntigravity(NSString *root) {
+    // A local test process and fictional summary rows, never the user's app.
+    NSFileManager *fm=NSFileManager.defaultManager;
+    NSString *app=[root stringByAppendingPathComponent:@"Library/Application Support/Antigravity"];
+    NSString *dir=[root stringByAppendingPathComponent:@".gemini/antigravity"];
+    NSString *presence=[dir stringByAppendingPathComponent:@"presence"];
+    for(NSString *folder in @[app,presence])
+        REQUIRE([fm createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *exe=[root stringByAppendingPathComponent:@"Antigravity"];
+    REQUIRE([fm copyItemAtPath:NSBundle.mainBundle.executablePath toPath:exe error:nil]);
+    NSString *singleton=[app stringByAppendingPathComponent:@"SingletonLock"];
+    NSString *file=[dir stringByAppendingPathComponent:@"conversation_summaries.db"];
+    NSString *parent=NSUUID.UUID.UUIDString,*worker=NSUUID.UUID.UUIDString;
+    NSString *lock=[presence stringByAppendingFormat:@"/%@.lock",parent];
+    int fd=open(lock.fileSystemRepresentation,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    REQUIRE(fd>=0 && !flock(fd,LOCK_EX|LOCK_NB));
+    // macOS SQLite can leave empty sidecars after close. Copy the completed
+    // checkpoint alone to simulate the desktop app's idle state.
+    NSString *seed=[dir stringByAppendingPathComponent:@"fixture.db"];
+    dbExec(seed,[NSString stringWithFormat:
+        @"PRAGMA journal_mode=WAL;"
+        "CREATE TABLE conversation_summaries(conversation_id,parent_conversation_id,workspace_uris,agent_name,"
+        "status,step_count,last_modified_time,not_fully_idle,killed,nesting_depth);"
+        "INSERT INTO conversation_summaries VALUES"
+        "('%@','','[\"file:///tmp/sample-web\"]','','CASCADE_RUN_STATUS_IDLE',42,datetime('now'),1,0,0),"
+        "('%@','%@','','pr-tests','CASCADE_RUN_STATUS_RUNNING',7,datetime('now'),1,0,1),"
+        "('%@','%@','','killed','CASCADE_RUN_STATUS_RUNNING',9,datetime('now'),1,1,1),"
+        "('%@','%@','','done','CASCADE_RUN_STATUS_IDLE',4,datetime('now'),0,0,1),"
+        "('%@','','','','CASCADE_RUN_STATUS_IDLE',4,datetime('now'),0,0,0),"
+        "('%@','','','','CASCADE_RUN_STATUS_RUNNING',4,'2001-01-01',1,0,0);PRAGMA wal_checkpoint(TRUNCATE)",
+        parent,worker,parent,NSUUID.UUID.UUIDString,parent,NSUUID.UUID.UUIDString,parent,
+        NSUUID.UUID.UUIDString,NSUUID.UUID.UUIDString]);
+    REQUIRE([fm copyItemAtPath:seed toPath:file error:nil]);
+    REQUIRE(!readRoster(root).count);
+    TestTerminal desktop=launchTerminal(root,exe);
+    NSString *target=[NSString stringWithFormat:@"test-machine-%d",desktop.pid];
+    REQUIRE([fm createSymbolicLinkAtPath:singleton withDestinationPath:target error:nil]);
+    REQUIRE(!readDisplayRoster(root,nil,NO).count);
+    Roster *first=readRoster(root);
+    REQUIRE(first.antigravity.count==2 && first.count==2 && [first countFor:Working]==1);
+    Session *lead=first.antigravity.firstObject,*child=first.antigravity.lastObject;
+    REQUIRE(lead.antigravity && [lead.label isEqual:@"Sample Web"] && [lead.steps isEqual:@42]);
+    REQUIRE(lead.workers==1 && lead.activeWorkers==1 && child.subagent);
+    REQUIRE([child.label isEqual:@"PR Tests"] && [child.project isEqual:lead.label] && !child.toolCalls);
+    REQUIRE(!todayCostText(first) && ![fm fileExistsAtPath:[file stringByAppendingString:@"-wal"]]);
+    // A live writer's newer state must win over the older on-disk checkpoint.
+    sqlite3 *writer=NULL;
+    REQUIRE(sqlite3_open(file.fileSystemRepresentation,&writer)==SQLITE_OK);
+    REQUIRE(!sqlite3_exec(writer,"UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_WAITING_FOR_APPROVAL',step_count=9 WHERE agent_name='pr-tests'",NULL,NULL,NULL));
+    Roster *pending=readRosterAfter(root,first);
+    REQUIRE(observeTransitions(first,pending,5000));
+    REQUIRE(pending.waiting.count==1 && pending.waiting.firstObject.need==ReviewApproval);
+    REQUIRE([pending.waiting.firstObject.steps isEqual:@9]);
+    Roster *same=readRosterAfter(root,pending);
+    REQUIRE(!observeTransitions(pending,same,5010) && same.waiting.firstObject.since==5000);
+    REQUIRE(!sqlite3_exec(writer,"UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE',not_fully_idle=0 WHERE agent_name='pr-tests'",NULL,NULL,NULL));
+    REQUIRE(sqlite3_close(writer)==SQLITE_OK);
+    Roster *idle=readRosterAfter(root,same);
+    REQUIRE(idle.count==1 && !idle.waiting.count && [idle.antigravity.firstObject.key isEqual:parent]);
+    close(fd);
+    Roster *open=readRosterAfter(root,idle);
+    REQUIRE(open.count==1 && open.antigravity.firstObject.phase==Open && !open.antigravity.firstObject.steps);
+    exitTerminal(desktop,YES);
+    REQUIRE(!readRosterAfter(root,open).count);
+    reapTerminal(desktop);
+    REQUIRE(!readRoster(root).count);
+    REQUIRE([fm removeItemAtPath:singleton error:nil]);
+    desktop=launchTerminal(root,exe);
+    target=[NSString stringWithFormat:@"mac-%d",desktop.pid];
+    REQUIRE([fm createSymbolicLinkAtPath:singleton withDestinationPath:target error:nil]);
+    REQUIRE(readRoster(root).antigravity.count==1);
+    exitTerminal(desktop,NO);reapTerminal(desktop);
+    REQUIRE(!readRoster(root).count);
+    puts("PASS  Antigravity • app lifetime, option, presence, workers, steps, WAL updates, alerts, exit and restart");
+}
 int main(int argc,const char **argv) {
     if (argc==2 && !strcmp(argv[1],"--test-terminal")) {
         char c;
@@ -763,16 +894,21 @@ int main(int argc,const char **argv) {
         testSessions(root);
         testTerminalExits(root);
         testResumedCodex(root);
+        testAntigravity(root);
         testContextLevels();
+        testTodayHeader();
         testBanners();
         REQUIRE([NSFileManager.defaultManager removeItemAtPath:root error:nil]);
         verifyRender(2,8,1);verifyRender(2,3,2);verifyRender(1,1,20);verifyRender(0,0,5);
         verifyRender(3,3,45);verifyRender(3,4,60);
         verifyRender(3,9,0);verifyRender(3,9,129);verifyRender(0,12,3);verifyRender(8,4,61);
         verifyRender(1,17,0);verifyRender(1,17,121);verifyRender(13,15,245);
-        puts("PASS  Layouts • original, five, two, zero, 12, multiple pages and USB frame geometry");
-        printf("PASS  Portrait frames • 13 layouts match the original rotation byte-for-byte (%.1f ms vs %.1f ms per frame)\n",
-            rotateSeconds*1000/13,referenceSeconds*1000/13);
+        verifyProviders(0,0,1,0);verifyProviders(0,1,2,15);verifyProviders(2,0,4,30);
+        verifyProviders(2,1,4,15);verifyProviders(3,5,4,105);
+        verifyProviders(5,7,14,0);verifyProviders(5,7,14,121);
+        puts("PASS  Layouts • one to three providers, 0–26 sessions, multiple pages and off-page alerts");
+        printf("PASS  Portrait frames • 20 layouts match the original rotation byte-for-byte (%.1f ms vs %.1f ms per frame)\n",
+            rotateSeconds*1000/20,referenceSeconds*1000/20);
     }
     return 0;
 }

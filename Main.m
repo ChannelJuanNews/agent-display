@@ -41,13 +41,14 @@ static int copyFrame(NSString *dest){
 @interface AppDelegate : NSObject<NSApplicationDelegate,NSMenuDelegate>
 @property NSStatusItem *icon;
 @property NSMenuItem *displayInfo, *counts, *toggle, *motion, *rateItem, *toolsItem, *chimeItem, *attention;
+@property NSMenuItem *antigravityItem;
 @property NSUserDefaults *preferences;
 @property NSMenu *sessionMenu, *costMenu;
 @property Roster *listed;
 @property dispatch_queue_t worker, scanner;
 @property CodexMonitor *monitor;
 @property dispatch_source_t timer, shutdownSignal;
-@property(nonatomic) BOOL pauseUpdates,reduceMotion,lowerFrameRate,sleeping,hideTools;
+@property(nonatomic) BOOL pauseUpdates,reduceMotion,lowerFrameRate,sleeping,hideTools,hideAntigravity;
 @end
 
 @implementation AppDelegate {
@@ -66,6 +67,10 @@ static int copyFrame(NSString *dest){
     self.preferences=preferences;
     self.toolsItem=[self add:@"Show tool calls" action:@selector(toggleTools:)];
     self.toolsItem.state=NSControlStateValueOn;
+    self.antigravityItem=[self add:@"Show Antigravity" action:@selector(toggleAntigravity:)];
+    self.antigravityItem.toolTip=@"Show local Antigravity sessions and subagents while the desktop app is open.";
+    self.hideAntigravity=[preferences boolForKey:@"hideAntigravity"];
+    self.antigravityItem.state=self.hideAntigravity?NSControlStateValueOff:NSControlStateValueOn;
     self.chimeItem=[self add:@"Chime when input is needed" action:@selector(toggleChime:)];
     self.chimeItem.state=[preferences boolForKey:@"inputChime"]?NSControlStateValueOn:NSControlStateValueOff;
     self.toggle=[self add:@"Pause updates" action:@selector(togglePause:)];
@@ -123,20 +128,21 @@ static int copyFrame(NSString *dest){
     Roster *snapshot=self.listed;
     [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Standard API estimates in USD · Plan charges may differ"]];
     if(snapshot.count){
-        double spent=0;BOOL partial=NO;
-        for(Session *s in [snapshot.codex?:@[] arrayByAddingObjectsFromArray:snapshot.claude?:@[]]){
-            spent+=s.cost.today;partial=partial||s.cost.partial;
-        }
-        NSString *amount=spent>0 && spent<.01?@"<$0.01":[NSString stringWithFormat:@"$%.2f",spent];
-        NSString *title=[NSString stringWithFormat:@"Today so far: %@%@ USD across open sessions",amount,partial?@"+":@""];
+        NSString *amount=todayCostText(snapshot);
+        NSString *title=amount?[NSString stringWithFormat:@"Today so far: %@ USD across open sessions",amount]
+                              :@"Today so far: No estimate available";
         NSMenuItem *row=[menu addItemWithTitle:title action:NULL keyEquivalent:@""];
         row.attributedTitle=[[NSAttributedString alloc] initWithString:title attributes:@{NSForegroundColorAttributeName:NSColor.labelColor}];
     }
-    for(NSArray *group in @[snapshot.codex?:@[],snapshot.claude?:@[]]){
+    for(NSArray *group in snapshot.groups){
         if(!group.count)continue;
         Session *first=group.firstObject;
         [menu addItem:NSMenuItem.separatorItem];
-        [menu addItem:[NSMenuItem sectionHeaderWithTitle:first.codex?@"Codex":@"Claude"]];
+        [menu addItem:[NSMenuItem sectionHeaderWithTitle:providerName(first.provider)]];
+        if(first.antigravity){
+            [menu addItemWithTitle:@"Token usage unavailable · excluded from today’s estimate" action:NULL keyEquivalent:@""];
+            continue;
+        }
         for(Session *s in group){
             NSString *title=[NSString stringWithFormat:@"%@  ·  %@  —  %@",s.label,s.tag,s.cost.summary?:@"No estimate available"];
             NSMenuItem *row=[menu addItemWithTitle:title action:NULL keyEquivalent:@""];
@@ -152,16 +158,22 @@ static int copyFrame(NSString *dest){
     Roster *snap=self.listed;
     NSArray *pending=snap.waiting?:@[];
     NSPredicate *normal=[NSPredicate predicateWithBlock:^BOOL(Session *s,NSDictionary *bindings){(void)bindings;return s.phase!=Waiting;}];
-    for(NSArray *items in @[pending,[snap.codex filteredArrayUsingPredicate:normal]?:@[],[snap.claude filteredArrayUsingPredicate:normal]?:@[]]){
+    NSMutableArray *sections=[NSMutableArray arrayWithObject:pending];
+    for(NSArray *group in snap.groups)[sections addObject:[group filteredArrayUsingPredicate:normal]];
+    for(NSArray *items in sections){
         if(!items.count)continue;
         if(menu.numberOfItems)[menu addItem:NSMenuItem.separatorItem];
         Session *first=items.firstObject;
-        [menu addItem:[NSMenuItem sectionHeaderWithTitle:first.phase==Waiting?@"Needs you":first.codex?@"Codex":@"Claude"]];
+        [menu addItem:[NSMenuItem sectionHeaderWithTitle:first.phase==Waiting?@"Needs you":providerName(first.provider)]];
         for(Session *s in items){
             BOOL waiting=s.phase==Waiting;
-            NSString *name=waiting?[NSString stringWithFormat:@"%@  ·  %@",s.codex?@"Codex":@"Claude",s.label]:s.label;
+            NSString *name=waiting?[NSString stringWithFormat:@"%@  ·  %@",providerName(s.provider),s.label]:s.label;
             NSString *label=[NSString stringWithFormat:@"%@  ·  %@  —  %@  %@",name,s.tag,waiting?s.actionText:s.activity?:phaseName(s.phase),elapsedTime(s.since,NSDate.date.timeIntervalSince1970)];
-            label=[label stringByAppendingFormat:@"  ·  %@",s.context.summary?:@"Context unavailable"];
+            if(s.antigravity){
+                if(s.steps)label=[label stringByAppendingFormat:@"  ·  %@ steps",s.steps];
+                if(s.subagent && s.project)label=[label stringByAppendingFormat:@"  ·  %@",s.project];
+                if(s.workers)label=[label stringByAppendingFormat:@"  ·  %lu/%lu workers active",s.activeWorkers,s.workers];
+            }else label=[label stringByAppendingFormat:@"  ·  %@",s.context.summary?:@"Context unavailable"];
             if(s.toolCalls)label=[label stringByAppendingFormat:@"  ·  %@ calls",s.toolText];
             NSMenuItem *row=[[NSMenuItem alloc] initWithTitle:label action:NULL keyEquivalent:@""];
             row.toolTip=s.cost.summary;
@@ -175,6 +187,12 @@ static int copyFrame(NSString *dest){
     BOOL hide=self.toolsItem.state==NSControlStateValueOn;
     self.toolsItem.state=hide?NSControlStateValueOff:NSControlStateValueOn;
     dispatch_async(self.worker,^{self.hideTools=hide;self->scanTime=0;self->nextPaint=0;});
+}
+-(void)toggleAntigravity:(id)sender {
+    BOOL hide=self.antigravityItem.state==NSControlStateValueOn;
+    self.antigravityItem.state=hide?NSControlStateValueOff:NSControlStateValueOn;
+    [self.preferences setBool:hide forKey:@"hideAntigravity"];
+    dispatch_async(self.worker,^{self.hideAntigravity=hide;self->scanTime=0;});
 }
 -(void)toggleChime:(id)sender {
     BOOL on=self.chimeItem.state==NSControlStateValueOff;
@@ -191,7 +209,7 @@ static int copyFrame(NSString *dest){
     self.icon.button.title=n?[NSString stringWithFormat:@" %lu",n]:@"";
     self.attention.hidden=!n;
     Session *s=pending.firstObject;
-    self.attention.title=n?[NSString stringWithFormat:@"%@  ·  %@  ·  %@  —  %@",s.codex?@"Codex":@"Claude",s.label,s.tag,s.actionText]:@"";
+    self.attention.title=n?[NSString stringWithFormat:@"%@  ·  %@  ·  %@  —  %@",providerName(s.provider),s.label,s.tag,s.actionText]:@"";
     if(n && fresh && self.chimeItem.state==NSControlStateValueOn)[[NSSound soundNamed:@"Glass"] play];
 }
 -(void)togglePause:(id)sender{
@@ -227,7 +245,8 @@ static int copyFrame(NSString *dest){
 }
 -(void)report:(double)wall connected:(BOOL)ok {
     NSString *status=self.pauseUpdates?@"Updates paused":ok?@"LIAN LI 8.8″  ·  Live":[NSString stringWithUTF8String:panelError()];
-    NSString *counts=[NSString stringWithFormat:@"%lu Codex   ·   %lu Claude   ·   %lu working",roster.codex.count,roster.claude.count,[roster countFor:Working]];
+    NSString *extra=roster.antigravity.count?[NSString stringWithFormat:@"   ·   %lu Antigravity",roster.antigravity.count]:@"";
+    NSString *counts=[NSString stringWithFormat:@"%lu Codex   ·   %lu Claude%@   ·   %lu working",roster.codex.count,roster.claude.count,extra,[roster countFor:Working]];
     NSUInteger pending=[roster countFor:Waiting];
     NSString *summary=pending?[counts stringByAppendingFormat:@"   ·   %lu awaiting input",pending]:counts;
     NSString *warning=roster.warning;
@@ -240,23 +259,26 @@ static int copyFrame(NSString *dest){
     NSString *version=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     NSDictionary *data=@{@"pid":@(getpid()),@"version":version?:@"dev",@"time":@(wall),@"state":status,@"acknowledged":@(frames),
         @"scans":@(scans),@"toolCounts":@(!self.hideTools),@"reducedMotion":@(self.reduceMotion),@"faults":@(faults),@"codex":@(roster.codex.count),@"claude":@(roster.claude.count),
+        @"antigravity":@(roster.antigravity.count),@"showAntigravity":@(!self.hideAntigravity),
         @"animationFPS":@(self.animationFPS),@"working":@([roster countFor:Working]),@"waiting":@([roster countFor:Waiting]),@"warning":roster.warning?:@""};
     [[NSJSONSerialization dataWithJSONObject:data options:0 error:nil] writeToFile:statusPath() atomically:YES];
 }
 -(void)scan {
     scanning=YES;
     Roster *previous=roster;
+    BOOL hideAntigravity=self.hideAntigravity;
     dispatch_async(self.scanner,^{@autoreleasepool{
-        Roster *next=readRosterAfter(NSHomeDirectory(),previous);
+        Roster *next=readDisplayRoster(NSHomeDirectory(),previous,!hideAntigravity);
         if(![self.monitor refresh:next.codex] && !next.warning.length)next.warning=@"Codex alerts offline";
         dispatch_async(self.worker,^{
             self->scanning=NO;
-            if(self.sleeping || self.pauseUpdates)return;
+            if(self.sleeping || self.pauseUpdates || hideAntigravity!=self.hideAntigravity)return;
             Roster *last=self->roster;
             BOOL fresh=observeTransitions(last,next,NSDate.date.timeIntervalSince1970);
             NSArray *pending=next.waiting;
             BOOL changed=fresh || !last || pending.count!=[last countFor:Waiting] ||
-                         last.codex.count!=next.codex.count || last.claude.count!=next.claude.count;
+                         last.codex.count!=next.codex.count || last.claude.count!=next.claude.count ||
+                         last.antigravity.count!=next.antigravity.count;
             next.hideTools=self.hideTools;
             self->roster=next;
             self->scans++;
