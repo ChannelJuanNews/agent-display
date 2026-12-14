@@ -300,13 +300,24 @@ static void detailLine(Session *s,int left,int end,int base,int bg,BOOL big) {
         box(split,base-(big?19:15),2,big?22:18,mix(bg,muted,.42));
     }
 }
+// Claude Code auto-compacts at about 92% of its window, so Claude warns
+// earlier than Codex, whose window already excludes its reserve.
+int contextLevel(Session *s) {
+    ContextUsage *c=s.context;
+    if(!c.used || c.window.integerValue<=0)return 0;
+    // Whole percents, so 85% means 85% on every window size.
+    long long percent=c.used.longLongValue*100/c.window.longLongValue;
+    long long warn=s.codex?85:75,critical=s.codex?95:85;
+    return percent>=critical?2:percent>=warn?1:0;
+}
 static void contextLine(Session *s,int left,int end,int base,int bg,BOOL big) {
     ContextUsage *c=s.context;
     BOOL known=c.used && c.window.integerValue>0;
     double fraction=known?MIN(1.,c.used.doubleValue/c.window.doubleValue):0.;
     int accent=s.codex?0x66DEFF:0xFFAC85;
-    if(fraction>=.95)accent=0xFF837D;
-    else if(fraction>=.85)accent=0xFFD75B;
+    int level=contextLevel(s);
+    if(level==2)accent=0xFF837D;
+    else if(level==1)accent=0xFFD75B;
     int labelSize=big?24:20;
     text(@"Tokens",left,base,labelSize,big?85:73,muted,B,0);
     int space=end-left-(big?95:79);
