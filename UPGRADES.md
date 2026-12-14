@@ -4,13 +4,20 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
-2. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
-3. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
-4. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-5. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+1. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
+2. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
+3. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
+4. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Build a branch without replacing the installed app
+
+Run `./build.sh --build-only` to compile, sign and verify a separate `build/Agent Display.app`. The script stages the bundle and its compiler outputs in a private temporary directory. A failed compile leaves both the installed app and the previous test copy intact. The plain build still updates the root bundle and `./restart.sh` still launches it.
+
+The previous script silently ignored the flag and built the root app. The new script rejects unknown or extra arguments before creating any files. `./test-build.sh`, included in the full suite, exercises a checkout with spaces in its path, two different bundle versions, signature checks, output aliases, repeat builds and a deliberate compiler failure. The test never launches either bundle.
+
+Local `main` advanced to the PR #13 merge and the previous branch was deleted locally and on GitHub.
 
 ### 2026-12-13 · Keep Claude context limits across display restarts
 

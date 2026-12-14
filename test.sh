@@ -11,3 +11,4 @@ mkdir -p build
     -framework IOKit -framework ImageIO -framework Accelerate -lsqlite3 Agents.m Context.m Costs.m CodexMonitor.m Board.m MenuTests.m build/Panel.o -o build/test-menu
 ./build/test-menu
 if test -f review/Agent-Display-Review.html && command -v node >/dev/null; then node review/check.cjs; fi
+./test-build.sh

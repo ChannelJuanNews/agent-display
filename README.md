@@ -72,10 +72,13 @@ With the app running, check for `Live` in `state` and an increasing `acknowledge
 
 ## Develop and test
 
+To check a branch while the panel is running, use `./build.sh --build-only`. It creates a signed test copy in `build/Agent Display.app`. The app driving the screen keeps running, and `./restart.sh` still points to the copy at the root of this checkout.
+
 | Command | Result |
 | --- | --- |
-| `./test.sh` | Runs session, exit, alert, usage, rendering and menu tests without sending frames to USB. |
-| `./build.sh && ./restart.sh` | Rebuilds the locally signed app and restarts this checkout's copy. |
+| `./test.sh` | Runs session, exit, alert, usage, rendering, menu and build isolation tests without sending frames to USB. |
+| `./build.sh --build-only` | Compiles, signs and verifies a test bundle under `build/`. |
+| `./build.sh && ./restart.sh` | Replaces the root `Agent Display.app` with a build from the current branch and relaunches it. |
 | `./docs/screenshots.sh --motion` | Regenerates the example PNGs and the seven-second GIF. The GIF requires FFmpeg. |
 | `./capture.sh my-frame` | Saves a USB-acknowledged frame and status under `review/frames/`. Requires the running app, a connected screen and ImageMagick. |
 
