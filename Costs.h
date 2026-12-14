@@ -14,3 +14,7 @@
 
 // Calculate estimates on the scanner queue, never on the panel draw loop.
 void updateTokenCosts(Roster *roster);
+
+// Format the open sessions' daily estimates for both the menu and the panel.
+// Returns nil if no session has a priced reading.
+NSString *todayCostText(Roster *roster);

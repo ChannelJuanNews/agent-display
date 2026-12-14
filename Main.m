@@ -123,12 +123,9 @@ static int copyFrame(NSString *dest){
     Roster *snapshot=self.listed;
     [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Standard API estimates in USD · Plan charges may differ"]];
     if(snapshot.count){
-        double spent=0;BOOL partial=NO;
-        for(Session *s in [snapshot.codex?:@[] arrayByAddingObjectsFromArray:snapshot.claude?:@[]]){
-            spent+=s.cost.today;partial=partial||s.cost.partial;
-        }
-        NSString *amount=spent>0 && spent<.01?@"<$0.01":[NSString stringWithFormat:@"$%.2f",spent];
-        NSString *title=[NSString stringWithFormat:@"Today so far: %@%@ USD across open sessions",amount,partial?@"+":@""];
+        NSString *amount=todayCostText(snapshot);
+        NSString *title=amount?[NSString stringWithFormat:@"Today so far: %@ USD across open sessions",amount]
+                              :@"Today so far: No estimate available";
         NSMenuItem *row=[menu addItemWithTitle:title action:NULL keyEquivalent:@""];
         row.attributedTitle=[[NSAttributedString alloc] initWithString:title attributes:@{NSForegroundColorAttributeName:NSColor.labelColor}];
     }

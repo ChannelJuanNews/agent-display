@@ -12,7 +12,7 @@ static Session *example(BOOL codex,NSString *label,NSString *tag,Phase phase,
     s.phase=phase;
     s.since=start-elapsed;
     s.toolCalls=@(calls);
-    s.cost=[[SessionCost alloc] initWithDollars:cost child:0 requests:calls partial:NO];
+    s.cost=[[SessionCost alloc] initWithDollars:cost child:0 requests:calls partial:NO today:cost];
     s.context=[[ContextUsage alloc] initWithUsed:@(tokens) window:codex?@258400:@200000];
     return s;
 }

@@ -37,6 +37,8 @@ Alerts require a pending input signal. Ordinary idle time, long-running commands
 
 ### Estimated token cost
 
+**Est. today** appears under the clock, including during alerts. It matches **Today so far** in the menu and covers all open sessions since local midnight. Closing a session removes its share. A `+` means some usage could not be priced or a session has no estimate. A dash means no session has a priced reading. A known zero is shown as `$0.00`.
+
 **API est.** shows what the tokens in the session's local history would cost at published standard API rates in USD. It includes earlier turns and survives compaction. This estimate is independent of your subscription, included credits, negotiated rates, priority or regional premiums, and account invoices. Tool services, searches and other non-token fees are excluded. A dash means there is no priced usage available. An amount ending in `+` includes only the part that could be priced.
 
 - **Codex** uses changes in cumulative token counters and the model in each turn. The reader separates ordinary input, cached input, cache writes and output. Reasoning counts once as part of output. It ignores duplicate snapshots and prices prompts over 272,000 tokens at the applicable long-context rates per request. Cache writes use the 30-minute price when retention is unspecified.

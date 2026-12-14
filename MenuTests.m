@@ -40,8 +40,14 @@ int main(void){
         demo.cost=[[SessionCost alloc] initWithDollars:42.50 child:0 requests:15 partial:NO];
         secondary.cost=nil;
         [a menuNeedsUpdate:a.costMenu];
-        EXPECT([a.costMenu.itemArray[1].title isEqual:@"Today so far: $0.00 USD across open sessions"]);
+        EXPECT([a.costMenu.itemArray[1].title isEqual:@"Today so far: $0.00+ USD across open sessions"]);
+        demo.cost=nil;
+        [a menuNeedsUpdate:a.costMenu];
+        EXPECT([a.costMenu.itemArray[1].title isEqual:@"Today so far: No estimate available"]);
         a.listed.claude=@[];
+        demo.cost=[[SessionCost alloc] initWithDollars:42.50 child:0 requests:15 partial:NO];
+        [a menuNeedsUpdate:a.costMenu];
+        EXPECT([a.costMenu.itemArray[1].title isEqual:@"Today so far: $0.00 USD across open sessions"]);
         demo.context=nil;
         [a menuNeedsUpdate:a.sessionMenu];
         EXPECT([a.sessionMenu.itemArray.lastObject.title containsString:@"Context unavailable"]);

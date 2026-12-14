@@ -517,13 +517,28 @@ static void requestHeader(NSArray<Session *> *requests,double now,int right) {
     box(1336,18,2,43,0x786441);
     text(s.actionText,1497,52,34,285,gold,B,1);
 }
-static void header(Roster *r,double now,int split,int page,int pages) {
+// Keep the estimate inside the clock column, even when an alert fills the banner.
+static void clockColumn(Roster *r,double now,int left) {
     NSDateComponents *comp=[NSCalendar.currentCalendar components:NSCalendarUnitHour|NSCalendarUnitMinute|NSCalendarUnitSecond fromDate:[NSDate dateWithTimeIntervalSince1970:now]];
     NSString *tm=[NSString stringWithFormat:@"%ld:%02ld:%02ld %@",(long)((comp.hour+11)%12+1),(long)comp.minute,(long)comp.second,comp.hour>=12?@"PM":@"AM"];
+    int center=(left+W)/2;
+    text(tm,center,r.count?33:52,32,221,white,CODE,1);
+    if(!r.count)return;
+    NSString *price=todayCostText(r)?:@"—";
+    int label=ceil(measured(@"Est. today",21,M)),gap=10;
+    int available=W-left-30-label-gap;
+    double natural=measured(price,27,B);
+    int size=MAX(13,MIN(27,(int)floor(27*available*1.12/MAX(1.,natural))));
+    int width=MIN(available,(int)ceil(natural*size/27.));
+    int x=center-(label+gap+width)/2;
+    text(@"Est. today",x,64,21,label,muted,M,0);
+    text(price,x+label+gap,65,size,width,0xADF2D6,B,0);
+}
+static void header(Roster *r,double now,int split,int page,int pages) {
     NSUInteger pending=[r countFor:Waiting],failed=[r countFor:Failed];
     int left=W-260;
     box(0,0,W,79,0x0B1422);
-    text(tm,W-25,52,32,221,white,CODE,2);
+    clockColumn(r,now,left);
     box(left,22,2,36,0x46586F);
     if(pending){
         requestHeader(r.waiting,now,left);

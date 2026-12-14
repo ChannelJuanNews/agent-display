@@ -264,6 +264,11 @@ static void testCosts(NSString *root){
     updateTokenCosts(daily);
     REQUIRE(fabs(day.cost.dollars-.60)<1e-9 && fabs(day.cost.today-.20)<1e-9);
     REQUIRE(fabs(codexDay.cost.dollars-.70)<1e-9 && fabs(codexDay.cost.today-.70)<1e-9);
+    REQUIRE([todayCostText(daily) isEqual:@"$0.90"]);
+    daily.codex=@[];
+    REQUIRE([todayCostText(daily) isEqual:@"$0.20"]);
+    daily.claude=@[];
+    REQUIRE(!todayCostText(daily));
     puts("PASS  Today's cost • requests count toward their own local day, untimed requests only toward the total");
 }
 static NSArray *examples(BOOL codex,NSUInteger n) {
@@ -336,6 +341,36 @@ static NSData *banner(Roster *roster,double now,NSString *example) {
     NSData *data=encodeFrame(section,NO);
     CGImageRelease(section);CGImageRelease(board);
     return data;
+}
+static NSData *headerSlice(Roster *r,int x,int y,int w,int h) {
+    CGImageRef frame=drawBoard(r,1797129032,0);
+    CGImageRef part=CGImageCreateWithImageInRect(frame,CGRectMake(x,y,w,h));
+    NSData *png=encodeFrame(part,NO);
+    CGImageRelease(part);CGImageRelease(frame);
+    return png;
+}
+static void testTodayHeader(void) {
+    Roster *r=[Roster new];r.codex=examples(YES,2);r.claude=examples(NO,1);
+    for(Session *s in r.codex){s.phase=Working;s.need=NoInput;}
+    Session *c=r.claude.firstObject;
+    REQUIRE([todayCostText(r) isEqual:@"$0.00"]);
+    NSData *before=headerSlice(r,1662,0,258,79);
+    NSData *providers=banner(r,1797129032,nil);
+    c.cost=[[SessionCost alloc] initWithDollars:2468.99 child:1 requests:42 partial:NO today:1432.71];
+    REQUIRE([todayCostText(r) isEqual:@"$1432.71"]);
+    NSData *after=headerSlice(r,1662,0,258,79);
+    REQUIRE(![before isEqual:after] && [providers isEqual:banner(r,1797129032,nil)]);
+    REQUIRE([c.cost.amount isEqual:@"$2468.99"]);
+    c.phase=Waiting;c.need=ReviewApproval;
+    NSData *alert=banner(r,1797129032,nil);
+    REQUIRE([after isEqual:headerSlice(r,1662,0,258,79)]);
+    c.cost=[[SessionCost alloc] initWithDollars:2500 child:0 requests:42 partial:YES today:.004];
+    REQUIRE([todayCostText(r) isEqual:@"<$0.01+"]);
+    REQUIRE([alert isEqual:banner(r,1797129032,nil)]);
+    REQUIRE(![after isEqual:headerSlice(r,1662,0,258,79)]);
+    r.codex=@[];c.cost=nil;
+    REQUIRE(!todayCostText(r));
+    puts("PASS  Daily header • lifetime totals stay separate, sub-cent and partial amounts, stable provider and alert areas");
 }
 static void testContextLevels(void) {
     // Claude warns before its auto-compaction near 92%; Codex keeps 85/95.
@@ -764,6 +799,7 @@ int main(int argc,const char **argv) {
         testTerminalExits(root);
         testResumedCodex(root);
         testContextLevels();
+        testTodayHeader();
         testBanners();
         REQUIRE([NSFileManager.defaultManager removeItemAtPath:root error:nil]);
         verifyRender(2,8,1);verifyRender(2,3,2);verifyRender(1,1,20);verifyRender(0,0,5);

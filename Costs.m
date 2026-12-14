@@ -3,6 +3,26 @@
 #import <sys/stat.h>
 #import <unistd.h>
 
+static NSString *amountText(double usd,BOOL partial) {
+    NSString *amount=usd>0 && usd<.01?@"<$0.01":[NSString stringWithFormat:@"$%.2f",usd];
+    return partial?[amount stringByAppendingString:@"+"]:amount;
+}
+
+NSString *todayCostText(Roster *roster) {
+    double total=0;
+    BOOL priced=NO,partial=NO;
+    for (NSArray *group in @[roster.codex?:@[],roster.claude?:@[]]) {
+        for (Session *s in group) {
+            SessionCost *cost=s.cost;
+            if (!cost) {partial=YES;continue;}
+            priced=YES;
+            total+=cost.today;
+            partial|=cost.partial;
+        }
+    }
+    return priced?amountText(total,partial):nil;
+}
+
 @implementation SessionCost
 - (instancetype)initWithDollars:(double)usd child:(double)child requests:(NSUInteger)n partial:(BOOL)partial {
     return [self initWithDollars:usd child:child requests:n partial:partial today:0];
@@ -10,8 +30,7 @@
 - (instancetype)initWithDollars:(double)usd child:(double)child requests:(NSUInteger)n partial:(BOOL)partial today:(double)today {
     if((self=[super init])){
         _today=today;_dollars=usd;_childDollars=child;_requests=n;_partial=partial;
-        _amount=usd>0 && usd<.01?@"<$0.01":[NSString stringWithFormat:@"$%.2f",usd];
-        if(partial)_amount=[_amount stringByAppendingString:@"+"];
+        _amount=amountText(usd,partial);
         _summary=[NSString stringWithFormat:@"Est. API cost %@ USD · %lu %@%@",_amount,n,
                   n==1?@"request":@"requests",partial?@" · partial":@""];
         if(child>0)_summary=[_summary stringByAppendingFormat:@" · includes $%.2f from subagents",child];
