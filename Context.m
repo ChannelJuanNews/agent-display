@@ -1,4 +1,5 @@
 #import "Context.h"
+#import "CacheIO.h"
 #import <fcntl.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -232,18 +233,8 @@ static NSDictionary *windowSizes(NSDictionary *raw,BOOL forDisk) {
     return sizes.count?[sizes copy]:nil;
 }
 
-static BOOL privateDirectory(NSString *path) {
-    struct stat st;
-    return !lstat(path.fileSystemRepresentation,&st) && S_ISDIR(st.st_mode) &&
-           st.st_uid==getuid() && !(st.st_mode&0077);
-}
-
 static NSDictionary *loadWindowCache(NSString *path) {
-    if(!privateDirectory(path.stringByDeletingLastPathComponent))return nil;
-    struct stat st;
-    if(lstat(path.fileSystemRepresentation,&st) || !S_ISREG(st.st_mode) || st.st_uid!=getuid() ||
-       (st.st_mode&0077) || st.st_size<=0 || st.st_size>65536)return nil;
-    NSData *data=[NSData dataWithContentsOfFile:path];
+    NSData *data=readPrivateCache(path,65536);
     NSDictionary *record=data?object([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]):nil;
     NSNumber *since=record[@"emptySince"];
     if(![since isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)since)==CFBooleanGetTypeID() ||
@@ -256,22 +247,8 @@ static NSDictionary *loadWindowCache(NSString *path) {
 // Publish a complete, owner-only file. A read-only cache directory must not
 // interfere with the in-memory limits or the rest of the dashboard.
 static BOOL saveWindowCache(NSString *path,NSDictionary *record) {
-    NSString *dir=path.stringByDeletingLastPathComponent;
-    if(record)[NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES
-        attributes:@{NSFilePosixPermissions:@0700} error:nil];
-    if(!privateDirectory(dir))return NO;
-    if(!record)return !unlink(path.fileSystemRepresentation) || errno==ENOENT;
-    NSData *data=[NSJSONSerialization dataWithJSONObject:record options:0 error:nil];
-    if(!data.length || data.length>65536)return NO;
-    char tmp[PATH_MAX];
-    if(strlcpy(tmp,[path stringByAppendingString:@".XXXXXX"].fileSystemRepresentation,sizeof tmp)>=sizeof tmp)return NO;
-    int fd=mkstemp(tmp);
-    if(fd<0)return NO;
-    BOOL complete=write(fd,data.bytes,data.length)==(ssize_t)data.length;
-    if(close(fd) || !complete || rename(tmp,path.fileSystemRepresentation)){
-        unlink(tmp);return NO;
-    }
-    return YES;
+    NSData *data=record?[NSJSONSerialization dataWithJSONObject:record options:0 error:nil]:nil;
+    return (!record || data) && writePrivateCache(path,data,65536);
 }
 
 // The live table takes precedence. A restart or another rewrite of an empty

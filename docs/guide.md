@@ -48,7 +48,9 @@ Alerts require a pending input signal. Ordinary idle time, long-running commands
 
 The rate table in [Costs.m](../Costs.m) ships with the app. When updating it, consult [OpenAI pricing](https://developers.openai.com/api/docs/pricing), [GPT-6.3 Astra long-context rates](https://developers.openai.com/api/docs/models/gpt-6.3-astra), and [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing). Rates can change. Missing or deleted history and unlogged requests can affect the estimate.
 
-The first read streams the available logs of open sessions, then checks for appended data every scan. The cost reader keeps file offsets, response identifiers and subtotals in memory. Closing a session removes its in-memory tally. Reopening a session rebuilds it from the remaining logs.
+The first launch reads the available cost history once. On a restart the app checks the saved file positions and totals against the current roster. For matching logs it resumes at the saved position and processes any new data, including a record that was only partly written. The scanner still checks for changes about once a second. Closing a session removes its contribution and its saved tally.
+
+The check uses file identity, length, timestamps and small samples from the beginning and previous end of each log. A replacement, truncation or failed check causes a fresh calculation for that session. A changed pricing table or time zone invalidates older totals. This assumes normal append-only logs. A manual edit confined to the middle of a log followed by an append can evade the sample check. To force a full calculation, quit the app, remove only the token-cost cache described below and reopen the app.
 
 ### Reading the token display
 
@@ -92,6 +94,8 @@ The short activity labels use recent event categories and may lag the underlying
 ### Data and privacy
 
 The running app saves Claude model IDs, positive token limits and the start of any temporary fallback in `~/Library/Caches/com.juan.agent-display/claude-windows-v1.json`. Only your account can read the file. The cache contains no session paths, prompts, usage history or account data. If the cache cannot be written, the in-memory fallback still works until the app quits. The preview and inventory utilities only read the cache.
+
+The owner-only file `~/Library/Caches/com.juan.agent-display/token-costs-v1.cache` holds open-session cost totals, daily subtotals, numeric pricing state, file metadata and hashes for log checks and duplicate detection. It contains no raw paths, session or message IDs, prompts or replies. The app batches ordinary changes for up to 30 seconds and saves when sessions close. The cache is limited to 16 MiB. Missing, unusable or damaged cache data falls back to the logs. The preview and inventory utilities calculate costs independently.
 
 Cloud-only agents, closed conversations, background helpers and unregistered processes are outside this view. The local schemas may change in a future release of either CLI. The display shows session labels, project folder names and identifiers. Keep those in mind when sharing a screenshot.
 
@@ -142,6 +146,8 @@ Use `./preview.sh` for an offline render. To put the current branch on the panel
 | `"./Agent Display.app/Contents/MacOS/AgentDisplay" --status` | Read the most recent status snapshot from the running app. |
 
 The status command reports the app version, process ID, timestamp, connection state and session counts. The `animationFPS` field gives the target for active animation (15 or 10). Check that `scans` increases as sessions refresh and `acknowledged` increases as the panel accepts frames. A growing `faults` count indicates repeated USB failures. The `warning` field reports unavailable data sources. A stale timestamp can mean the app is paused, asleep or no longer running.
+
+Two fields describe the first scan after launch. `costStartupRestored` counts sessions that successfully resumed from the cache. `costStartupBytes` counts log bytes processed by the cost parser, excluding the small validation reads and the separate context checks. A value of zero is normal when all cost histories are unchanged.
 
 ## USB protocol
 

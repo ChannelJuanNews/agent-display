@@ -12,6 +12,15 @@
 - (instancetype)initWithDollars:(double)usd child:(double)child requests:(NSUInteger)n partial:(BOOL)partial today:(double)today;
 @end
 
+// The menu app owns one reader on its scanner queue. A nil path keeps tests
+// and offline tools independent of the user's cost cache.
+@interface CostReader : NSObject
+- (instancetype)initWithCacheFile:(NSString *)path;
+- (void)update:(Roster *)roster;
+@property(readonly) NSUInteger startupRestored;
+@property(readonly) uint64_t startupBytes;
+@end
+
 // Calculate estimates on the scanner queue, never on the panel draw loop.
 void updateTokenCosts(Roster *roster);
 

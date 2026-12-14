@@ -47,6 +47,7 @@ static int copyFrame(NSString *dest){
 @property Roster *listed;
 @property dispatch_queue_t worker, scanner;
 @property CodexMonitor *monitor;
+@property CostReader *costReader;
 @property dispatch_source_t timer, shutdownSignal;
 @property(nonatomic) BOOL pauseUpdates,reduceMotion,lowerFrameRate,sleeping,hideTools,hideAntigravity;
 @end
@@ -109,6 +110,8 @@ static int copyFrame(NSString *dest){
     [self add:@"Quit Agent Display" action:@selector(quit:)].keyEquivalent=@"q";
     self.worker=dispatch_queue_create("com.juan.agent-display.render",DISPATCH_QUEUE_SERIAL);
     self.scanner=dispatch_queue_create("com.juan.agent-display.scanner",DISPATCH_QUEUE_SERIAL);
+    self.costReader=[[CostReader alloc] initWithCacheFile:[NSHomeDirectory()
+        stringByAppendingPathComponent:@"Library/Caches/com.juan.agent-display/token-costs-v1.cache"]];
     self.monitor=[[CodexMonitor alloc] initWithSocketPath:[NSHomeDirectory() stringByAppendingPathComponent:@".codex/app-server-control/app-server-control.sock"]];
     self.timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,self.worker);
     [self scheduleFrames];
@@ -260,6 +263,7 @@ static int copyFrame(NSString *dest){
     NSDictionary *data=@{@"pid":@(getpid()),@"version":version?:@"dev",@"time":@(wall),@"state":status,@"acknowledged":@(frames),
         @"scans":@(scans),@"toolCounts":@(!self.hideTools),@"reducedMotion":@(self.reduceMotion),@"faults":@(faults),@"codex":@(roster.codex.count),@"claude":@(roster.claude.count),
         @"antigravity":@(roster.antigravity.count),@"showAntigravity":@(!self.hideAntigravity),
+        @"costStartupRestored":@(self.costReader.startupRestored),@"costStartupBytes":@(self.costReader.startupBytes),
         @"animationFPS":@(self.animationFPS),@"working":@([roster countFor:Working]),@"waiting":@([roster countFor:Waiting]),@"warning":roster.warning?:@""};
     [[NSJSONSerialization dataWithJSONObject:data options:0 error:nil] writeToFile:statusPath() atomically:YES];
 }
@@ -269,7 +273,7 @@ static int copyFrame(NSString *dest){
     BOOL hideAntigravity=self.hideAntigravity;
     dispatch_async(self.scanner,^{@autoreleasepool{
         refreshClaudeWindowCache(NSHomeDirectory());
-        Roster *next=readDisplayRoster(NSHomeDirectory(),previous,!hideAntigravity);
+        Roster *next=readDisplayRoster(NSHomeDirectory(),previous,!hideAntigravity,self.costReader);
         if(![self.monitor refresh:next.codex] && !next.warning.length)next.warning=@"Codex alerts offline";
         dispatch_async(self.worker,^{
             self->scanning=NO;
