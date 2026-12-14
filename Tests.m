@@ -240,6 +240,30 @@ static void testCosts(NSString *root){
     updateTokenCosts([Roster new]);updateTokenCosts(r);
     REQUIRE(t.cost.partial && t.cost.requests==3 && s.cost.requests==2);
     puts("PASS  Claude cost • split cache lifetimes, duplicate messages, subagents, revised totals and reopening");
+
+    // Each request counts toward the local day in its own timestamp.
+    NSISO8601DateFormatter *iso=[NSISO8601DateFormatter new];
+    iso.formatOptions=NSISO8601DateFormatWithInternetDateTime|NSISO8601DateFormatWithFractionalSeconds;
+    NSString *now=[iso stringFromDate:[NSDate dateWithTimeIntervalSinceNow:-1]];
+    NSString *earlier=[iso stringFromDate:[NSDate dateWithTimeIntervalSinceNow:-2*86400]];
+    NSDictionary *(^at)(NSDictionary *,NSString *)=^NSDictionary *(NSDictionary *row,NSString *when){
+        NSMutableDictionary *m=[row mutableCopy];m[@"timestamp"]=when;return m;};
+    Session *day=[Session new];day.key=NSUUID.UUID.UUIDString;
+    Session *codexDay=[Session new];codexDay.codex=YES;codexDay.key=NSUUID.UUID.UUIDString;codexDay.model=@"gpt-6.3-astra";
+    Roster *daily=[Roster new];daily.claude=@[day];daily.codex=@[codexDay];
+    NSString *dayLog=[root stringByAppendingFormat:@"/.claude/projects/-tmp-atlas-ios/%@.jsonl",day.key];
+    save(dayLog,at(message(@"claude-fable-5-2",@"t1",@1000,@1000),now));
+    append(dayLog,at(message(@"claude-fable-5-2",@"t2",@1000,@1000),earlier));
+    append(dayLog,message(@"claude-fable-5-2",@"t3",@1000,@1000));
+    day.context=claudeContext(root,@{@"sessionId":day.key,@"cwd":@"/tmp/atlas_ios"});
+    NSString *codexLog=[root stringByAppendingFormat:@"/.codex/sessions/rollout-%@.jsonl",codexDay.key];
+    save(codexLog,@{@"type":@"turn_context",@"payload":@{@"model":codexDay.model}});
+    append(codexLog,at(bill(usage(272000,200000,2000,1000),usage(272000,200000,2000,1000)),now));
+    codexDay.context=codexContext(root,codexDay.key,codexLog);
+    updateTokenCosts(daily);
+    REQUIRE(fabs(day.cost.dollars-.60)<1e-9 && fabs(day.cost.today-.20)<1e-9);
+    REQUIRE(fabs(codexDay.cost.dollars-.70)<1e-9 && fabs(codexDay.cost.today-.70)<1e-9);
+    puts("PASS  Today's cost • requests count toward their own local day, untimed requests only toward the total");
 }
 static NSArray *examples(BOOL codex,NSUInteger n) {
     NSMutableArray *agents=[NSMutableArray array];

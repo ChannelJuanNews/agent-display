@@ -4,18 +4,25 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Reliability: every frame is redrawn and re-encoded at 15 fps.** Drawing the board takes about 9% of a core and the JPEG encode about 8%. Skipping the encode and USB send for unchanged frames would help most, but it could let the panel fall back to its own screen if it expects steady frames. That needs a hardware test, so ask before shipping. Lower-risk first step: measure how often consecutive frames are identical.
-2. **Reliability: the first scan streams every open session's full cost history.** After a launch, the first `readRoster` reads hundreds of MB of logs on the scanner queue before the board shows costs. Consider reading the newest data first, or reporting costs as partial until the backfill finishes.
-3. **Readability: bar colors rarely warn before compaction.** The bar turns yellow at 85% and red at 95% of the window, but Claude Code auto-compacts at about 92% of its window. Consider thresholds based on the compaction point. This is a design decision, so ask first.
-4. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing (for example, before its first write), `claudeContext` lists every folder under `~/.claude/projects` on each scan. Cache the miss for a few seconds or until the directory changes.
-5. **Developer experience: `./test.sh` is slow on a busy Mac.** It took about 95 seconds under heavy load. Find the slowest groups and print per-group timings so regressions are visible.
-6. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
-7. **Features: daily cost summary.** Add a menu item showing today's estimated cost across open sessions. It's local and read-only, built from the existing cost tallies.
-8. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
-9. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-10. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+1. **Reliability: animation keeps the panel at 15 fps while agents work.** After the earlier fixes the app uses about 23% of a core, mostly JPEG encoding (about 10%) and drawing (about 6%). Skipping unchanged frames would not help: a measurement on 2026-12-13 found 0 of 59 consecutive frames identical while sessions were working. The real lever is a lower animation frame rate (for example 10 fps), which changes how the board looks, so ask first.
+2. **Readability: bar colors rarely warn before compaction.** The bar turns yellow at 85% and red at 95% of the window, but Claude Code auto-compacts at about 92% of its window. Consider thresholds based on the compaction point. This is a design decision, so ask first.
+3. **Features: today's cost on the board.** The menu now shows today's estimated cost across open sessions. A small header figure could show it on the panel too, if there's room next to the clock. That's a layout change, so ask first.
+4. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
+5. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
+6. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
+7. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
+8. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
+9. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Show today's estimated cost in the menu
+
+The cost menu only listed each open session's lifetime estimate, so there was no way to see what a day of work cost. Each session's ledger in `Costs.m` now also adds every request's cost to the local calendar day in the request's own log timestamp. Timestamps are parsed by hand, because a history backfill can hold many thousands of rows. Requests without a timestamp count only toward the total. `SessionCost` gains a `today` amount, and **Estimated token costs** opens with "Today so far: $X USD across open sessions", marked with `+` when any estimate is partial. The board is unchanged.
+
+- **Files:** `Costs.h`, `Costs.m`, `Main.m`, `Tests.m`, `MenuTests.m`, `docs/guide.md`, `UPGRADES.md`
+- **Verified:** A new "Today's cost" test gives a Claude session three equally priced requests (today, two days ago, and untimed) plus a Codex request from today. It requires the totals to include all of them and today's amounts to include only today's. A new menu check requires the "Today so far" line to sum the sessions and carry the partial marker. Both failed before the change (there was no `today`) and pass after. `./test.sh` passes all 19 groups, `./build.sh` has no warnings, and `./preview.sh` renders. A probe against local sessions gave today amounts no larger than each session's total.
+- **Also logged:** PRs #6 (incremental Codex tool counts) and #7 (narrow header count) merged, and all merged branches were deleted locally and on GitHub. The test suite takes about 19 seconds on a lightly loaded Mac, so the slow-tests item was dropped. A frame measurement reworded the frame-rate item.
 
 ### 2026-12-13 · Keep the state count in a narrow header
 

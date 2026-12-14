@@ -32,6 +32,15 @@ int main(void){
         [a menuNeedsUpdate:a.costMenu];
         EXPECT([a.costMenu.itemArray.lastObject.title containsString:@"$11.10+"]);
         EXPECT([a.costMenu.itemArray.lastObject.title containsString:@"includes $2.32 from subagents"]);
+        // The cost menu opens with today's total across open sessions.
+        demo.cost=[[SessionCost alloc] initWithDollars:42.50 child:0 requests:15 partial:NO today:12];
+        secondary.cost=[[SessionCost alloc] initWithDollars:11.10 child:2.32 requests:10 partial:YES today:3.10];
+        [a menuNeedsUpdate:a.costMenu];
+        EXPECT([a.costMenu.itemArray[1].title isEqual:@"Today so far: $15.10+ USD across open sessions"]);
+        demo.cost=[[SessionCost alloc] initWithDollars:42.50 child:0 requests:15 partial:NO];
+        secondary.cost=nil;
+        [a menuNeedsUpdate:a.costMenu];
+        EXPECT([a.costMenu.itemArray[1].title isEqual:@"Today so far: $0.00 USD across open sessions"]);
         a.listed.claude=@[];
         demo.context=nil;
         [a menuNeedsUpdate:a.sessionMenu];
