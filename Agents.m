@@ -96,7 +96,10 @@ static NSString *shortLabel(NSString *candidate, NSString *dir, NSString *fallba
     NSMutableArray *parts=[NSMutableArray array];
     for (NSString *word in [label componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" -_"]]) {
         if (!word.length) continue;
-        [parts addObject:special[word.lowercaseString]?:([word isEqual:word.lowercaseString]||[word isEqual:word.uppercaseString] ? word.capitalizedString : word)];
+        // Title-case lowercase and shouted words. Keep short or numbered acronyms (LL2, SDK) and mixed case.
+        BOOL acronym=[word isEqual:word.uppercaseString] && ![word isEqual:word.lowercaseString] &&
+            (word.length<=3 || [word rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet].location!=NSNotFound);
+        [parts addObject:special[word.lowercaseString]?:(!acronym && ([word isEqual:word.lowercaseString]||[word isEqual:word.uppercaseString]) ? word.capitalizedString : word)];
     }
     return parts.count ? [parts componentsJoinedByString:@" "] : fallback;
 }
