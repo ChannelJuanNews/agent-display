@@ -246,6 +246,23 @@ static NSArray *examples(BOOL codex,NSUInteger n) {
     }
     return agents;
 }
+// The original rotation, kept as the reference for the USB payload.
+static NSData *referenceFrame(CGImageRef img) {
+    size_t w=CGImageGetWidth(img),h=CGImageGetHeight(img);
+    CGColorSpaceRef cs=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef c=CGBitmapContextCreate(NULL,h,w,8,h*4,cs,kCGImageAlphaNoneSkipLast|kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    CGContextTranslateCTM(c,h,0);CGContextRotateCTM(c,M_PI_2);
+    CGContextDrawImage(c,CGRectMake(0,0,w,h),img);
+    CGImageRef out=CGBitmapContextCreateImage(c);CGContextRelease(c);
+    NSMutableData *data=[NSMutableData data];
+    CGImageDestinationRef dest=CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,CFSTR("public.jpeg"),1,NULL);
+    CGImageDestinationAddImage(dest,out,(__bridge CFDictionaryRef)@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@0.91});
+    REQUIRE(CGImageDestinationFinalize(dest));
+    CFRelease(dest);CGImageRelease(out);
+    return data;
+}
+static double rotateSeconds,referenceSeconds;
 static void verifyRender(int clients,int claude,NSInteger frame) {
     Roster *r=[Roster new];r.claude=examples(NO,claude);r.codex=examples(YES,clients);
     observeTransitions(nil,r,1797129032);
@@ -253,7 +270,11 @@ static void verifyRender(int clients,int claude,NSInteger frame) {
     REQUIRE(screen && CGImageGetWidth(screen)==1920 && CGImageGetHeight(screen)==480);
     NSString *file=[NSString stringWithFormat:@"build/sample-%d-%d-%ld.png",clients,claude,(long)frame];
     REQUIRE([encodeFrame(screen,NO) writeToFile:file atomically:YES]);
+    double t0=CFAbsoluteTimeGetCurrent();
     NSData *jpeg=encodeFrame(screen,YES);
+    double t1=CFAbsoluteTimeGetCurrent();
+    REQUIRE([jpeg isEqual:referenceFrame(screen)]);
+    rotateSeconds+=t1-t0;referenceSeconds+=CFAbsoluteTimeGetCurrent()-t1;
     REQUIRE(jpeg.length<512000 && jpeg.length>1000);
     CGImageSourceRef src=CGImageSourceCreateWithData((__bridge CFDataRef)jpeg,NULL);
     REQUIRE(src);
@@ -605,6 +626,8 @@ int main(int argc,const char **argv) {
         verifyRender(3,9,0);verifyRender(3,9,129);verifyRender(0,12,3);verifyRender(8,4,61);
         verifyRender(1,17,0);verifyRender(1,17,121);verifyRender(13,15,245);
         puts("PASS  Layouts • original, five, two, zero, 12, multiple pages and USB frame geometry");
+        printf("PASS  Portrait frames • 13 layouts match the original rotation byte-for-byte (%.1f ms vs %.1f ms per frame)\n",
+            rotateSeconds*1000/13,referenceSeconds*1000/13);
     }
     return 0;
 }

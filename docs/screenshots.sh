@@ -9,7 +9,7 @@ case "${1:-}" in
 esac
 mkdir -p build/doc-frames docs/images
 /usr/bin/clang -I. -fobjc-arc -Wall -Wextra -O2 -framework Foundation -framework CoreText \
-    -framework CoreGraphics -framework ImageIO -lsqlite3 Agents.m Context.m Costs.m Board.m \
+    -framework CoreGraphics -framework ImageIO -framework Accelerate -lsqlite3 Agents.m Context.m Costs.m Board.m \
     docs/screenshots.m -o build/screenshots
 build/screenshots "$@"
 if [ "${1:-}" = --motion ]; then
