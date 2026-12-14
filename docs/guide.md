@@ -7,7 +7,7 @@
 Open **Agent Display.app** to run the local Claude and Codex dashboard on the LIAN LI 8.8″ USB panel. The Mac menu bar shows a terminal icon when no one needs input and a bell with a count while requests are pending. The app runs until you quit it or log out. It installs no login item.
 
 - **Open sessions** puts requests first, then lists the other sessions with status, context usage and tool calls.
-- **Estimated token costs** lists the estimated US dollar cost and request count for each open session. Claude totals also show the share from local subagent logs.
+- **Estimated token costs** opens with **Today so far**, the estimated cost of requests made since local midnight across open sessions, then lists the estimated US dollar cost and request count for each open session. Claude totals also show the share from local subagent logs. Each request counts toward the day in its own log timestamp. Closing a session removes its share from today's total.
 - **Show tool calls** toggles the number of calls in each agent's current or last turn. Requests for input stay visible either way.
 - **Chime when input is needed** plays a single sound when a request appears or changes kind. It starts off. The app remembers your selection.
 - **Pause updates** freezes the last frame and releases the USB connection. Resume to refresh the display.

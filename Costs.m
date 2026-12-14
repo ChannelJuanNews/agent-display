@@ -5,8 +5,11 @@
 
 @implementation SessionCost
 - (instancetype)initWithDollars:(double)usd child:(double)child requests:(NSUInteger)n partial:(BOOL)partial {
+    return [self initWithDollars:usd child:child requests:n partial:partial today:0];
+}
+- (instancetype)initWithDollars:(double)usd child:(double)child requests:(NSUInteger)n partial:(BOOL)partial today:(double)today {
     if((self=[super init])){
-        _dollars=usd;_childDollars=child;_requests=n;_partial=partial;
+        _today=today;_dollars=usd;_childDollars=child;_requests=n;_partial=partial;
         _amount=usd>0 && usd<.01?@"<$0.01":[NSString stringWithFormat:@"$%.2f",usd];
         if(partial)_amount=[_amount stringByAppendingString:@"+"];
         _summary=[NSString stringWithFormat:@"Est. API cost %@ USD · %lu %@%@",_amount,n,
@@ -100,6 +103,26 @@ static double price(NSString *model,Usage u,long long extended,BOOL codex){
     return -1;
 }
 
+// The local calendar day of a record's ISO 8601 UTC timestamp, or LLONG_MIN.
+// Parsed by hand because history backfills can hold many thousands of rows.
+static long long localDay(NSDictionary *row){
+    NSString *stamp=str(row[@"timestamp"]);
+    struct tm t={0};
+    if(stamp.length<19 || sscanf(stamp.UTF8String,"%4d-%2d-%2dT%2d:%2d:%2d",&t.tm_year,&t.tm_mon,&t.tm_mday,&t.tm_hour,&t.tm_min,&t.tm_sec)!=6)
+        return LLONG_MIN;
+    t.tm_year-=1900;t.tm_mon-=1;
+    time_t when=timegm(&t);
+    struct tm local;
+    if(when==-1 || !localtime_r(&when,&local))return LLONG_MIN;
+    return (long long)floor((double)(when+local.tm_gmtoff)/86400);
+}
+static long long today(void){
+    time_t now=time(NULL);
+    struct tm local;
+    localtime_r(&now,&local);
+    return (long long)floor((double)(now+local.tm_gmtoff)/86400);
+}
+
 // Only numeric usage, request IDs and file cursors survive a scan.
 @interface LogCursor : NSObject
 @property dev_t device;
@@ -113,6 +136,7 @@ static double price(NSString *model,Usage u,long long extended,BOOL codex){
 @interface Ledger : NSObject
 @property NSMutableDictionary<NSString *,LogCursor *> *files;
 @property NSMutableDictionary<NSString *,NSNumber *> *messages;
+@property NSMutableDictionary<NSNumber *,NSNumber *> *days;
 @property NSString *model;
 @property Usage previous;
 @property double usd,children;
@@ -122,8 +146,12 @@ static double price(NSString *model,Usage u,long long extended,BOOL codex){
 
 @implementation Ledger
 - (instancetype)init {
-    if((self=[super init])){_files=[NSMutableDictionary dictionary];_messages=[NSMutableDictionary dictionary];}
+    if((self=[super init])){_files=[NSMutableDictionary dictionary];_messages=[NSMutableDictionary dictionary];_days=[NSMutableDictionary dictionary];}
     return self;
+}
+- (void)add:(double)usd on:(NSDictionary *)row {
+    long long day=localDay(row);
+    if(day!=LLONG_MIN)self.days[@(day)]=@(self.days[@(day)].doubleValue+usd);
 }
 - (void)readCodex:(NSDictionary *)row {
     NSDictionary *event=dict(row[@"payload"]);
@@ -152,6 +180,7 @@ static double price(NSString *model,Usage u,long long extended,BOOL codex){
     double usd=price(self.model,increment,0,YES);
     if(usd<0){self.partial=YES;return;}
     self.usd+=usd;self.requests++;
+    [self add:usd on:row];
 }
 - (void)readClaude:(NSDictionary *)row session:(NSString *)sid child:(BOOL)child {
     if(![row[@"type"] isEqual:@"assistant"] || [row[@"isApiErrorMessage"] isEqual:@YES])return;
@@ -174,6 +203,7 @@ static double price(NSString *model,Usage u,long long extended,BOOL codex){
     if(!prior)self.requests++;
     double change=usd-prior.doubleValue;
     self.usd+=change;
+    [self add:change on:row];
     if(child)self.children+=change;
 }
 @end
@@ -275,7 +305,7 @@ static SessionCost *estimate(Session *s,NSMutableDictionary<NSString *,Ledger *>
     }
     if(!book.requests)return nil;
     return [[SessionCost alloc] initWithDollars:book.usd child:book.children
-                                     requests:book.requests partial:book.partial];
+                                     requests:book.requests partial:book.partial today:book.days[@(today())].doubleValue];
 }
 
 void updateTokenCosts(Roster *r){
