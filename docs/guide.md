@@ -122,9 +122,17 @@ The original five-round review uses private captures. Its input data and generat
 
 ## Local utilities
 
+### Check a branch while the panel is running
+
+Run `./build.sh --build-only` from the checkout. The script compiles in a temporary directory, signs the app locally and verifies the signature before publishing `build/Agent Display.app`. If compilation or signing fails, the previous test copy stays in place. The build leaves the installed bundle and its running process alone. You can verify the test copy again with `/usr/bin/codesign --verify --strict "build/Agent Display.app"`.
+
+Use `./preview.sh` for an offline render. To put the current branch on the panel, run `./build.sh && ./restart.sh`. The plain build replaces `Agent Display.app` in the checkout root. Restart always uses that root path. The `--status` command reads the running app’s shared status, even when invoked through the test copy.
+
 | Command | Purpose |
 | --- | --- |
-| `./build.sh` | Compile the app, sign it locally and verify the signature. |
+| `./build.sh --build-only` | Compile and verify an isolated app in `build/Agent Display.app`. |
+| `./build.sh` | Build, sign and verify the root app used by `./restart.sh`. |
+| `./test-build.sh` | Run both build modes and failure cases in a temporary checkout without launching an app. Included in `./test.sh`. |
 | `./restart.sh` | Relaunch the copy in this checkout. If a different copy is running, quit it from its menu first. |
 | `./test.sh` | Check cost estimates, tool counts, input alerts, context, compaction, normal exits, forced kills, layouts and native menus. The optional review check runs when its HTML and Node.js are available. |
 | `"./Agent Display.app/Contents/MacOS/AgentDisplay" --status` | Read the most recent status snapshot from the running app. |
