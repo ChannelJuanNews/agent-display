@@ -336,6 +336,19 @@ static NSData *banner(Roster *roster,double now,NSString *example) {
     CGImageRelease(section);CGImageRelease(board);
     return data;
 }
+static void testContextLevels(void) {
+    // Claude warns before its auto-compaction near 92%; Codex keeps 85/95.
+    Session *s=[Session new];
+    long long cases[][3]={{0,74,0},{0,75,1},{0,84,1},{0,85,2},{0,93,2},{1,84,0},{1,85,1},{1,94,1},{1,95,2}};
+    for(size_t i=0;i<sizeof cases/sizeof *cases;i++){
+        s.codex=cases[i][0];
+        s.context=[[ContextUsage alloc] initWithUsed:@(cases[i][1]*4000) window:@400000];
+        REQUIRE(contextLevel(s)==(int)cases[i][2]);
+    }
+    s.context=[[ContextUsage alloc] initWithUsed:nil window:@400000];
+    REQUIRE(contextLevel(s)==0);
+    puts("PASS  Context colors • Claude yellow at 75% and red at 85%, Codex at 85% and 95%");
+}
 static void testBanners(void) {
     // A narrow provider header still shows what its sessions are doing.
     Roster *narrow=[Roster new];narrow.codex=examples(YES,2);narrow.claude=examples(NO,1);
@@ -678,6 +691,7 @@ int main(int argc,const char **argv) {
         testCosts(root);
         testSessions(root);
         testTerminalExits(root);
+        testContextLevels();
         testBanners();
         REQUIRE([NSFileManager.defaultManager removeItemAtPath:root error:nil]);
         verifyRender(2,8,1);verifyRender(2,3,2);verifyRender(1,1,20);verifyRender(0,0,5);

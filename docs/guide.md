@@ -47,7 +47,7 @@ The first read streams the available logs of open sessions, then checks for appe
 
 ### Reading the token display
 
-**Tokens** shows the latest **used / window** counts for each session. The continuous bar below the numbers is the fraction used. It turns yellow at 85% and red at 95%.
+**Tokens** shows the latest **used / window** counts for each session. The continuous bar below the numbers is the fraction used. For Codex it turns yellow at 85% and red at 95%. For Claude it turns yellow at 75% and red at 85%, because Claude Code auto-compacts at about 92% of its window and the bar should warn first.
 
 The display checks for new data once per second. Counts change when an agent writes a new usage record and can drop after compaction. A dash means a reading is unavailable. These counts describe the current context, independent of cumulative billing and subscription limits.
 

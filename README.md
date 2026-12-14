@@ -23,7 +23,7 @@ Look for the terminal icon in the menu bar. Choose **Open sessions** to check th
 
 ## Reading the display
 
-Each card shows a project name, a short thread or terminal ID, the current state and its duration. The context bar turns yellow at 85% and red at 95%. **Tool calls** counts actions in the current or most recent turn. **API est.** estimates the session's token cost in USD using the rates in [Costs.m](Costs.m). Your actual bill can differ.
+Each card shows a project name, a short thread or terminal ID, the current state and its duration. The context bar turns yellow at 85% and red at 95%, or at 75% and 85% for Claude so it warns before Claude Code auto-compacts. **Tool calls** counts actions in the current or most recent turn. **API est.** estimates the session's token cost in USD using the rates in [Costs.m](Costs.m). Your actual bill can differ.
 
 **Closing an agent clears its card** on the next successful scan, typically within a second. Idle terminals stay visible. Codex can keep working in a background server after its terminal closes. See [session detection](docs/guide.md#session-detection) for how the app distinguishes the two.
 

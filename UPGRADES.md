@@ -4,17 +4,24 @@ One focused improvement per run. The backlog is ranked by user impact divided by
 
 ## Backlog
 
-1. **Reliability: animation keeps the panel at 15 fps while agents work.** After the earlier fixes the app uses about 23% of a core, mostly JPEG encoding (about 10%) and drawing (about 6%). Skipping unchanged frames would not help: a measurement on 2026-12-13 found 0 of 59 consecutive frames identical while sessions were working. The real lever is a lower animation frame rate (for example 10 fps), which changes how the board looks, so ask first.
-2. **Readability: bar colors rarely warn before compaction.** The bar turns yellow at 85% and red at 95% of the window, but Claude Code auto-compacts at about 92% of its window. Consider thresholds based on the compaction point. This is a design decision, so ask first.
-3. **Features: today's cost on the board.** The menu now shows today's estimated cost across open sessions. A small header figure could show it on the panel too, if there's room next to the clock. That's a layout change, so ask first.
-4. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
-5. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
-6. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
-7. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
-8. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
-9. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
+1. **Reliability: add a "Lower frame rate" menu toggle.** Approved on 2026-12-13: a menu option next to Reduce motion, off by default, that animates at 10 fps instead of 15. The app uses about 23% of a core while agents work, mostly JPEG encoding and drawing, and no two frames match while sessions work, so a lower rate is the only lever. Expect about a third less drawing and encoding. Remember the choice like the chime setting.
+2. **Features: today's cost on the board.** The menu shows today's estimated cost across open sessions. A small header figure could show it on the panel too, if there's room next to the clock. That's a layout change, so ask first.
+3. **Correctness: an app launched while the window table is empty shows 1M.** The hold added on 2026-12-13 lives in memory, so it can't help when the app starts during an empty spell. This is rare; persisting the last full table would fix it, but it means writing a small app file.
+4. **Developer experience: building replaces the installed app.** `./build.sh` writes into the checkout's `Agent Display.app`, so building another branch swaps the binary that `./restart.sh` launches. Document this, or add a build-only target.
+5. **Reliability: moved-session lookup lists every project folder.** When a Claude session's expected log is missing, `claudeContext` lists every folder under `~/.claude/projects` on each scan. That costs well under a millisecond with about 50 folders, so it ranks low.
+6. **Reliability: the first scan streams every open session's full cost history.** It measured 1.2 s with three open sessions on 2026-12-13, so it ranks low unless launches feel slow.
+7. **Correctness: context could show a dash on very long Claude logs.** The reader scans at most the last 8 MiB and skips records over 1 MiB. A replay of more than 14,000 points across the four largest local logs (172 to 270 MB) found no case, so this ranks low until one is seen.
+8. **Features: launch at login.** This needs a login item (`SMAppService`), which is a permissions change, so it needs your approval before work starts.
 
 ## Done
+
+### 2026-12-13 · Warn before Claude compacts
+
+The context bar turned yellow at 85% and red at 95% of the window for every session, but Claude Code auto-compacts at about 92% of its window. A Claude bar rarely turned red before compaction cleared it. As approved, Claude bars now turn yellow at 75% and red at 85%, while Codex keeps 85% and 95%, because Codex's reported window already excludes its reserve. The thresholds live in a new `contextLevel` function in `Board.m`, which works in whole percents so the result is exact on any window size; the Codex results are mathematically unchanged.
+
+- **Files:** `Board.h`, `Board.m`, `Tests.m`, `README.md`, `docs/guide.md`, `UPGRADES.md`
+- **Verified:** A new "Context colors" test checks nine boundary cases for both providers, plus a missing count. It failed before the change (no `contextLevel`) and passes after. A before/after render of Claude cards at 50%, 80% and 88% shows peach, peach and yellow becoming peach, yellow and red. `./docs/screenshots.sh` output is byte-identical, so the examples didn't change. `./test.sh` passes all 20 groups, `./build.sh` has no warnings, and `./preview.sh` renders. With the panel connected, the relaunched app reached `Live` with no faults, a Codex card at 95.5% showed red and a Claude card at 70.7% stayed peach.
+- **Also logged:** PR #8 (today's cost in the menu) merged and its branch was deleted. You chose a menu toggle for a lower frame rate, now backlog item 1.
 
 ### 2026-12-13 · Show today's estimated cost in the menu
 
