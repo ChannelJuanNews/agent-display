@@ -196,7 +196,9 @@ static ContextUsage *snapshot(NSString *file,NSString *sid,BOOL codex) {
     static NSCache *cache;
     static dispatch_once_t once;
     dispatch_once(&once,^{cache=[NSCache new];cache.countLimit=64;});
-    NSArray *key=@[sid,@(codex),@(st.st_dev),@(st.st_ino),@(st.st_size),@(st.st_mtimespec.tv_sec),@(st.st_mtimespec.tv_nsec)];
+    // A rename can preserve every stat field. The cost reader needs the current
+    // source path even when the usage numbers themselves have not changed.
+    NSArray *key=@[file,sid,@(codex),@(st.st_dev),@(st.st_ino),@(st.st_size),@(st.st_mtimespec.tv_sec),@(st.st_mtimespec.tv_nsec)];
     ContextUsage *result=[cache objectForKey:key];
     if(!result){
         result=readTail(fd,st.st_size,codex,sid);
@@ -344,26 +346,65 @@ static NSNumber *configuredWindow(NSString *home,NSString *model) {
     return size;
 }
 
+// A missing log can appear inside an existing folder without changing the
+// projects directory. Cache its listing, never a negative session lookup.
+static NSArray<NSString *> *projectFolders(NSString *projects) {
+    static NSCache *listings;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{listings=[NSCache new];listings.countLimit=2;});
+    struct stat st;
+    if(stat(projects.fileSystemRepresentation,&st) || !S_ISDIR(st.st_mode))return nil;
+    NSArray *key=@[projects,@(st.st_dev),@(st.st_ino),@(st.st_mtimespec.tv_sec),@(st.st_mtimespec.tv_nsec),
+                   @(st.st_ctimespec.tv_sec),@(st.st_ctimespec.tv_nsec)];
+    NSArray *names=[listings objectForKey:key];
+    if(!names){
+        names=[NSFileManager.defaultManager contentsOfDirectoryAtPath:projects error:nil];
+        if(names)[listings setObject:names forKey:key];
+    }
+    return names;
+}
+
+static ContextUsage *claudeLog(NSString *projects,NSString *sid,NSString *slug) {
+    static NSCache *locations;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{locations=[NSCache new];locations.countLimit=64;});
+    NSArray *key=@[projects,sid];
+    NSString *known=[locations objectForKey:key];
+    NSString *filename=[sid stringByAppendingPathExtension:@"jsonl"];
+    NSString *prefix=[projects.stringByResolvingSymlinksInPath stringByAppendingString:@"/"];
+    ContextUsage *(^readFolder)(NSString *)=^ContextUsage *(NSString *name){
+        NSString *path=[[projects stringByAppendingPathComponent:name] stringByAppendingPathComponent:filename];
+        if(![NSFileManager.defaultManager fileExistsAtPath:path] ||
+           ![path.stringByResolvingSymlinksInPath hasPrefix:prefix])return nil;
+        return snapshot(path,sid,NO);
+    };
+    // The registry always wins. Treat a remembered folder as a hint and use
+    // the same containment, ownership and freshness checks on every path.
+    ContextUsage *reading=readFolder(slug);
+    if(reading)return reading;
+    if(known){
+        if(![known isEqual:slug])reading=readFolder(known);
+        if(reading)return reading;
+        [locations removeObjectForKey:key];
+    }
+    for(NSString *name in projectFolders(projects)){
+        if([name isEqual:slug] || [name isEqual:known])continue;
+        reading=readFolder(name);
+        if(reading){
+            [locations setObject:name forKey:key];
+            return reading;
+        }
+    }
+    return nil;
+}
+
 ContextUsage *claudeContext(NSString *home,NSDictionary *registry) {
     NSString *sid=string(registry[@"sessionId"]);
     if(![[NSUUID alloc] initWithUUIDString:sid])return nil;
     NSString *projects=[home stringByAppendingPathComponent:@".claude/projects"];
-    NSString *filename=[sid stringByAppendingPathExtension:@"jsonl"];
     NSMutableString *slug=[string(registry[@"cwd"]) mutableCopy];
     [slug replaceOccurrencesOfString:@"[^A-Za-z0-9]" withString:@"-" options:NSRegularExpressionSearch range:NSMakeRange(0,slug.length)];
-    NSString *dir=[projects stringByAppendingPathComponent:slug];
-    NSString *path=[dir stringByAppendingPathComponent:filename];
-    NSFileManager *fm=NSFileManager.defaultManager;
-    if(![fm fileExistsAtPath:path]){
-        // Resumed sessions can have moved to another project or a shortened slug.
-        for(NSString *name in [fm contentsOfDirectoryAtPath:projects error:nil]){
-            NSString *candidate=[[projects stringByAppendingPathComponent:name] stringByAppendingPathComponent:filename];
-            if([fm fileExistsAtPath:candidate]){path=candidate;break;}
-        }
-    }
-    NSString *prefix=[projects.stringByResolvingSymlinksInPath stringByAppendingString:@"/"];
-    if(![path.stringByResolvingSymlinksInPath hasPrefix:prefix])return nil;
-    ContextUsage *reading=snapshot(path,sid,NO);
+    ContextUsage *reading=claudeLog(projects,sid,slug);
     NSNumber *override=capacity(registry[@"contextWindowSize"])?:capacity(registry[@"context_window_size"]);
     if(!override && reading.model.length && !reading.explicitWindow && !asksFor1M(reading.model,reading.requestedModel))
         override=configuredWindow(home,reading.model);

@@ -69,6 +69,10 @@ When you quit or kill a terminal agent, its card, alerts, and cost entry clear o
 
 **Claude** reads `~/.claude/sessions` and checks the registered process ID, owner and start time. It ignores exit records and processes that have already exited, even when their registry file remains. A terminal number or process ID distinguishes duplicate names. Shell mode has its own label.
 
+If you resume a Claude session from a different folder, Agent Display checks the expected log path first on every scan. It then tries the last folder where it found that session ID. If the log moves again, the scanner searches the other project folders and updates the path used for context, tool counts and token costs. A log that appears later can be picked up on the next scan.
+
+The scanner keeps recent folder matches and project directory listings in memory. It refreshes the listing when the projects directory changes. If a log is still missing, it checks the candidate paths again because a new file in an existing folder can appear without changing the parent directory. These lookup hints are never saved to disk.
+
 **Antigravity Desktop** uses the main process identified by `~/Library/Application Support/Antigravity/SingletonLock`. Agent Display checks the owner, process name and liveness, so helper processes do not become cards. The purple section disappears when the main app exits. This integration targets the local Mac desktop app, tested with version 2.40.0.
 
 Held locks in `~/.gemini/antigravity/presence` identify open conversations. The scanner reads selected fields from `~/.gemini/antigravity/conversation_summaries.db` in read-only mode. It also accepts active top-level sessions updated since launch and includes their running or still-attached workers. Killed workers and old idle conversations are excluded. A worker can be working while the parent is idle. The display reads no conversation titles, previews, messages or raw summaries.
